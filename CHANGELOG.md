@@ -17,7 +17,7 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - [x] Task 1.1 Fastify scaffold (subagent)
 - [ ] Task 1.2 WS protocol + command bus
 - [ ] Task 1.3 heartbeat
-- [ ] Task 1.4b Android client (Kotlin)
+- [x] Task 1.4b Android client (Kotlin)
 - [ ] Task 1.4c Rust core + Tauri desktop
 - [ ] Task 1.4d headless client daemon
 - [ ] Task 1.5 onboarding flow (absorbs wg.kranium.me)
@@ -90,3 +90,16 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - Repo created: https://github.com/chog-pamp/mastermind (public, via existing PAT)
 - Local repo pushed: main branch, full history (Phase 0 + tasks 1.1-1.4d)
 - Next: Task 1.4b Android client (Kotlin/Compose) with GitHub Releases from day one
+
+## 2026-11-30 — Task 1.4b COMPLETE (verified by hermes)
+
+- android/ — Kotlin + Jetpack Compose client (minSdk 26, targetSdk 34, me.kranium.mastermind), Gradle Kotlin DSL + wrapper
+- Config screen: hub URL + device id persisted (SharedPreferences), save & connect / disconnect buttons, live status
+- Foreground service (persistent notification, dataSync type): WS protocol v1 per docs/PROTOCOL.md — hello (device id via x-client-cn header, same as Rust client) → hello_ok(heartbeat_interval) → hb every interval with REAL battery APIs (BatteryManager capacity, charging from ACTION_BATTERY_CHANGED sticky, screen from PowerManager)
+- Actions: ping → ack {pong}; tasker.* → Android broadcast with payload keys as typed extras (Tasker "Intent Received" bridge); unknown → ack ok:false; toast feedback on every ack
+- Auto-reconnect exponential backoff 1s→60s, reset after a real session (same policy as client/src/main.rs)
+- Offline cache: SQLite (devices + commands tables, same model as client/src/cache.rs); /devices snapshot per connection
+- Local build verified on the rig: ./gradlew assembleRelease BUILD SUCCESSFUL, signed APK 6.9 MB, apksigner verify OK (self-signed release cert)
+- Release pipeline: .github/workflows/release.yml — tag v* → assembleRelease signed from Actions secrets (KEYSTORE_BASE64/KEYSTORE_PASSWORD/KEY_ALIAS set via API) → GitHub Release with APK
+- Keystore committed (android/keystore/); password NOT committed, lives in Actions secrets only
+- Note: sdkman's java-25 on the rig breaks Kotlin 2.0 DSL — build with JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
