@@ -1,0 +1,5 @@
+{
+  "pixel":   { "wg_ip": "10.8.0.2", "role": "phone", "shizuku": "stock-shizuku-migrate" },
+  "huawei":  { "wg_ip": "10.8.0.3", "role": "phone", "shizuku": "pending", "capabilities": ["ir-blaster"] },
+  "samsung": { "wg_ip": "10.8.0.4", "role": "satellite", "shizuku": "pending", "panel_default": true }
+}
