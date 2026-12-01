@@ -38,3 +38,4 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - docs/PROTOCOL.md written + FROZEN by hermes (subagent response got truncated; its code was complete and committed — spec reconstructed from verified live behavior)
 - Note: subagent status=failed was a REPORT truncation, not a build failure — all core work landed and verified
 - DECISION (leo, awake): Android client ships via GitHub Releases from day one (no debug-sideload loop)
+- Sweeper VERIFIED: pixel online:1 → client stopped → online:0 after ~90s. Task 1.2 fully complete.
