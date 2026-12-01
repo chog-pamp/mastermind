@@ -103,3 +103,11 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - Release pipeline: .github/workflows/release.yml — tag v* → assembleRelease signed from Actions secrets (KEYSTORE_BASE64/KEYSTORE_PASSWORD/KEY_ALIAS set via API) → GitHub Release with APK
 - Keystore committed (android/keystore/); password NOT committed, lives in Actions secrets only
 - Note: sdkman's java-25 on the rig breaks Kotlin 2.0 DSL — build with JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+
+## 2026-12-01 — Task 1.4b COMPLETE (verified by hermes) 📱
+
+- ANDROID CLIENT v0.1.0 RELEASED: https://github.com/chog-pamp/mastermind/releases/tag/v0.1.0 (app-release.apk 6.9MB, signed, verified via API + aapt2)
+- Kotlin+Compose app: config screen, foreground service, REAL battery hb, Tasker intent bridge, offline cache, reconnect backoff — protocol v1 frozen, caps [ping, tasker]
+- Release pipeline live: GitHub Actions build green on tag (CI fix: runner's preinstalled SDK, setup-android step removed)
+- Local rig build also works: JAVA_HOME=java-21 required (sdkman's Java 25 breaks Kotlin DSL — noted)
+- REMAINING FOR LEO: install the APK on the Pixel, set hub URL + device id 'pixel', connect over VPN — the dogfood loop (phone controls rig) closes
