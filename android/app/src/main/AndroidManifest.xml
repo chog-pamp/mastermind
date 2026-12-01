@@ -10,7 +10,8 @@
         android:icon="@drawable/ic_launcher"
         android:label="Mastermind"
         android:theme="@style/Theme.Mastermind"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
