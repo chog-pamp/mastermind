@@ -37,3 +37,4 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - Offline sweeper test running (device should flip offline ~90s after client stop)
 - docs/PROTOCOL.md written + FROZEN by hermes (subagent response got truncated; its code was complete and committed — spec reconstructed from verified live behavior)
 - Note: subagent status=failed was a REPORT truncation, not a build failure — all core work landed and verified
+- DECISION (leo, awake): Android client ships via GitHub Releases from day one (no debug-sideload loop)
