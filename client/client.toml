@@ -1,0 +1,7 @@
+# mastermind-client — dev config for the 'rig' (this host, against the local hub)
+hub_url = "ws://127.0.0.1:7020"
+device_id = "rig"
+caps = ["ping", "shell", "pm2"]
+cache_path = "./cache.db"       # dev; /var/lib/mastermind/cache.db in production
+shell = "/bin/sh"
+cmd_deadline_ms = 20000

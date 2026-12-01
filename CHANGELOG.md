@@ -64,3 +64,13 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - Subagent hit z-ai/glm-5.3-flash provider timeout mid-build; partial work survived uncommitted: client/Cargo.toml + src/cache.rs (104L) + src/config.rs (82L)
 - Hermes verified the partial state (no main.rs yet, hub untouched), re-dispatched with resume-not-recreate instructions
 - Nothing else affected: hub healthy, tasks 1.1-1.3 verified complete
+
+## 2026-12-01 — Task 1.4d COMPLETE: headless rust client daemon
+
+- client/src/main.rs (~300L): tokio loop — loads config.toml (arg or ./client.toml), connects ws://<hub>/ws with x-client-cn (mTLS placeholder), hello {v:1,device,caps} → hello_ok (close 4401 → retry), hb every advertised interval (battery:100/charging:true/screen:false), cmd → ack within SLA. Reconnect backoff 1s→60s exponential, reset after any session that survived the handshake.
+- Actions: ping → {pong}; shell {command} → sh -c, ack {stdout,stderr,exit}, 4KB-capped (stderr dropped first when over); pm2 {name,action} → sh -c "pm2 <action> <name>" with verb allowlist (list/status/jlist/restart/start/stop/flush) + metachar-free name check; unknown action → ack ok:false. Every cmd logged to the offline cache.
+- Offline cache (cache.rs, reused as-is): per connection the client GETs /devices (hand-rolled HTTP/1.1, no reqwest — hub is plain loopback HTTP) and stores the snapshot; commands table is a local audit log. Verified: 4 device rows + 4 command entries.
+- Hub: migrations/004-add-rig.sql adds the rig row (kind=computer, wg_ip=10.8.0.1 — wg0 exists on this host), executed idempotently (INSERT OR IGNORE) at boot from server.mjs next to migrate003. pm2 restarted, rig row confirmed.
+- VERIFIED live: (a) rig online:1 within 3s of start; (b) POST /cmd/rig/shell "echo hello-from-rust" → status:acked, stdout "hello-from-rust"; (c) node test/ws-client.mjs pixel SIMULTANEOUSLY → pixel AND rig both online:1, rig ping acked {pong}; (d) kill rust client → rig online:0 at last_hb+90s (sweeper, confirmed ~58s after kill); (e) pm2 status → acked exit:0 with 4KB truncation kicking in; unknown action reboot → status:failed, error "unsupported action: reboot"; (f) reconnect backoff against dead port: 1s → 2s → 4s.
+- Build: cargo build clean (2 dead_code warnings: cache device_count/command_count reserved for the 1.4c GUI).
+- Daemon left running against the local hub; not yet pm2-managed (production service + install step belongs to a later packaging task).

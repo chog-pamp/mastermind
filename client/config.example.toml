@@ -1,0 +1,9 @@
+# mastermind-client — example config (copy to /etc/mastermind/client.toml)
+# The client cert path is a PLACEHOLDER: the hub currently authenticates via
+# the x-client-cn header (mTLS terminated by Caddy later) — plain WS now.
+hub_url = "wss://mastermind.kranium.me"
+device_id = "rig"
+# caps defaults to ["ping","shell","pm2"]
+# cache_path defaults to /var/lib/mastermind/cache.db
+# shell defaults to /bin/sh
+# cmd_deadline_ms defaults to 20000 (must stay under the 30 s ack SLA)

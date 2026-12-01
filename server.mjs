@@ -75,6 +75,11 @@ function migrate003() {
 }
 migrate003();
 
+// Task 1.4d: bootstrap the 'rig' headless computer row (see migrations/004).
+// Same document-shape/run-in-code pattern: the .sql file documents intent,
+// the idempotent INSERT OR IGNORE executed here is what actually runs.
+db.exec(readFileSync(join(ROOT, 'migrations', '004-add-rig.sql'), 'utf8'));
+
 // Crash recovery: in-memory liveness is lost on restart — nothing is online.
 db.prepare('UPDATE devices SET online = 0').run();
 

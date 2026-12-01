@@ -3,3 +3,7 @@ data/*.db
 data/*.db-*
 .env
 core.*
+# rust client
+client/target/
+client/cache.db
+client/cache.db-*

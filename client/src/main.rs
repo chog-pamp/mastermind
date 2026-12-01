@@ -1,0 +1,356 @@
+// mastermind-client — headless daemon (Task 1.4d)
+//
+// Connects to the hub at ws://<hub>/ws, speaks Mastermind WS protocol v1
+// (docs/PROTOCOL.md): hello → hello_ok, hb every 30 s, cmd → ack.
+// Device identity rides the x-client-cn header (mTLS placeholder, same as
+// test/ws-client.mjs). Reconnects with 1 s → 60 s exponential backoff;
+// backoff resets after any session that completed the handshake.
+//
+// Executed actions:
+//   ping               → ack {pong: <epoch-ms>}
+//   shell {command}    → <shell> -c <cmd>, ack {stdout, stderr, exit}
+//   pm2 {name, action} → <shell> -c "pm2 <action> <name>", same ack shape
+//   anything else      → ack ok:false {error: "unsupported action: …"}
+// Results are truncated to 4 KB. Every command is acked within the 30 s SLA
+// (execution deadline ≤ 20 s default), logged to the offline cache, and a
+// failure never tears down the connection.
+
+mod cache;
+mod config;
+
+use cache::Cache;
+use config::Config;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::HeaderName;
+use tokio_tungstenite::tungstenite::Message;
+
+const MAX_RESULT_BYTES: usize = 4 * 1024;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const BACKOFF_MIN: u64 = 1;
+const BACKOFF_MAX: u64 = 60;
+
+fn truncate(s: &str) -> String {
+    if s.len() <= MAX_RESULT_BYTES {
+        return s.to_string();
+    }
+    let mut end = MAX_RESULT_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[truncated]", &s[..end])
+}
+
+// Shared writer: heartbeat ticks and spawned ack tasks both push frames here.
+type Tx = Arc<tokio::sync::Mutex<futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    Message,
+>>>;
+
+async fn send_json(tx: &Tx, frame: &Value) {
+    if let Err(e) = tx.lock().await.send(Message::text(frame.to_string())).await {
+        eprintln!("[client] send failed: {e}");
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// --- command execution ------------------------------------------------------
+
+// Runs the action and always acks (ok:false with error on failure).
+async fn execute(tx: Tx, cache: Arc<Cache>, shell: &str, deadline: Duration,
+                 id: String, action: String, payload: Value) {
+    let (ok, result) = match action.as_str() {
+        "ping" => (true, json!({ "pong": now_ms() })),
+        "shell" => {
+            let cmd = payload.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if cmd.is_empty() {
+                (false, json!({ "error": "shell requires payload.command:string" }))
+            } else {
+                shell_exec(shell, cmd, deadline).await
+            }
+        }
+        "pm2" => {
+            let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let act = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            // The pair is joined into one sh -c string: only allowlist verbs and
+            // metachar-free names pass through (hub ACLs come later, Task 2).
+            let verbs = ["list", "status", "jlist", "restart", "start", "stop", "flush"];
+            let safe = |s: &str| {
+                !s.is_empty()
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            };
+            if !verbs.contains(&act) || !safe(name) {
+                (false, json!({
+                    "error": "pm2 requires action in [list,status,jlist,restart,start,stop,flush] and a safe name"
+                }))
+            } else {
+                shell_exec(shell, &format!("pm2 {act} {name}"), deadline).await
+            }
+        }
+        other => (false, json!({ "error": format!("unsupported action: {other}") })),
+    };
+    cache.store_command(&action, ok, &result);
+    send_json(&tx, &json!({ "type": "ack", "id": id, "ok": ok, "result": result })).await;
+}
+
+// <shell> -c <script>, execution deadline well under the 30 s ack SLA.
+async fn shell_exec(shell: &str, script: &str, deadline: Duration) -> (bool, Value) {
+    let run = tokio::process::Command::new(shell)
+        .arg("-c")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match tokio::time::timeout(deadline, run).await {
+        Err(_) => (false, json!({ "error": format!("execution exceeded {deadline:?}") })),
+        Ok(Err(e)) => (false, json!({ "error": format!("spawn failed: {e}") })),
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let code = out.status.code().unwrap_or(-1);
+            let mut res = json!({
+                "stdout": truncate(stdout.trim_end()),
+                "stderr": truncate(stderr.trim_end()),
+                "exit": code,
+            });
+            // Per-field cap ×2 fields + overhead can still exceed 4 KB total;
+            // shrink stderr first so stdout (the usual payload of interest) wins.
+            if res.to_string().len() > MAX_RESULT_BYTES {
+                res["stderr"] = json!("[dropped: result over 4 KB]");
+            }
+            if res.to_string().len() > MAX_RESULT_BYTES {
+                res["stdout"] = json!(truncate(stdout.trim_end().split_at(
+                    (MAX_RESULT_BYTES / 2).min(stdout.trim_end().len())
+                ).0));
+            }
+            (out.status.success(), res)
+        }
+    }
+}
+
+// --- one connection session -------------------------------------------------
+// Err(true)  = handshake rejected (close 4401/unknown device) — keep retrying,
+//              but the caller knows hello never landed.
+// Err(false) = connect/transport failure.
+// Ok(())     = socket lived through the handshake, then closed — the caller
+//              resets the backoff (we were clearly registered).
+
+async fn run_session(cfg: &Config, cache: &Arc<Cache>) -> Result<(), bool> {
+    let mut request = cfg
+        .ws_url()
+        .into_client_request()
+        .map_err(|e| { eprintln!("[client] bad hub url {}: {e}", cfg.ws_url()); false })?;
+    request.headers_mut().insert(
+        HeaderName::from_static("x-client-cn"),
+        cfg.device_id.parse().expect("device id is a valid header value"),
+    );
+
+    let (ws, _resp) = match tokio_tungstenite::connect_async(request).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[client] connect failed: {e}");
+            return Err(false);
+        }
+    };
+    eprintln!("[client] connected to {}", cfg.ws_url());
+    let (sink, mut stream) = ws.split();
+    let tx: Tx = Arc::new(tokio::sync::Mutex::new(sink));
+
+    // Handshake: hello within 5 s of connect (hub closes 4401 otherwise).
+    send_json(
+        &tx,
+        &json!({ "type": "hello", "v": 1, "device": cfg.device_id, "caps": cfg.caps }),
+    )
+    .await;
+
+    let first = match tokio::time::timeout(HELLO_TIMEOUT, stream.next()).await {
+        Err(_) => { eprintln!("[client] hello timeout"); return Err(false); }
+        Ok(None) => { eprintln!("[client] closed before hello_ok"); return Err(false); }
+        Ok(Some(Err(e))) => { eprintln!("[client] ws error during handshake: {e}"); return Err(false); }
+        Ok(Some(Ok(msg))) => {
+            let text = msg.into_text().unwrap_or_default();
+            match serde_json::from_str::<Value>(&text) {
+                Ok(v) if v.get("type").and_then(|t| t.as_str()) == Some("hello_ok") => {
+                    let hb = v.get("heartbeat_interval").and_then(|x| x.as_u64()).unwrap_or(30);
+                    eprintln!("[client] registered as {} (hb every {hb}s)", cfg.device_id);
+                    Ok(hb)
+                }
+                Ok(v) if v.get("type").and_then(|t| t.as_str()) == Some("error") => {
+                    eprintln!("[client] handshake rejected: {v}");
+                    Err(true)
+                }
+                Ok(v) => {
+                    eprintln!("[client] unexpected first frame: {v}");
+                    Err(true)
+                }
+                Err(_) => {
+                    eprintln!("[client] non-JSON first frame: {text}");
+                    Err(true)
+                }
+            }
+        }
+    };
+    let hb_secs = match first {
+        Ok(hb) => hb.max(1),
+        Err(rejected) => return Err(rejected),
+    };
+
+    // Offline cache: snapshot the hub device list once per connection.
+    let snapshot_cache = Arc::clone(cache);
+    let (base, path, cn) = (cfg.http_base(), cfg.devices_path.clone(), cfg.device_id.clone());
+    tokio::spawn(async move {
+        match http_get_json(&base, &path, &cn).await {
+            Ok(v) if v.is_array() => {
+                let rows: Vec<Value> = v.as_array().cloned().unwrap_or_default();
+                match snapshot_cache.store_devices(&rows) {
+                    Ok(()) => eprintln!("[client] cached {} device rows", rows.len()),
+                    Err(e) => eprintln!("[client] cache store_devices: {e}"),
+                }
+            }
+            Ok(_) => eprintln!("[client] /devices gave unexpected shape, skipped"),
+            Err(e) => eprintln!("[client] /devices refresh skipped: {e}"),
+        }
+    });
+
+    let mut hb = tokio::time::interval(Duration::from_secs(hb_secs));
+    hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = hb.tick() => {
+                send_json(&tx, &json!({
+                    "type": "hb", "battery": 100, "charging": true, "screen": false
+                })).await;
+            }
+            msg = stream.next() => {
+                let frame = match msg {
+                    None => { eprintln!("[client] hub closed the socket"); return Ok(()); }
+                    Some(Err(e)) => { eprintln!("[client] ws error: {e}"); return Ok(()); }
+                    Some(Ok(f)) => f,
+                };
+                if !frame.is_text() { continue; }
+                let v: Value = match serde_json::from_str(frame.to_text().unwrap_or("")) {
+                    Ok(v) => v,
+                    Err(_) => { eprintln!("[client] non-JSON frame, ignored"); continue; }
+                };
+                match v.get("type").and_then(|t| t.as_str()) {
+                    Some("cmd") => {
+                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if id.is_empty() {
+                            eprintln!("[client] cmd without id, ignored");
+                            continue;
+                        }
+                        let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let payload = v.get("payload").cloned().unwrap_or_else(|| json!({}));
+                        eprintln!("[client] cmd {action} ({id}) — executing");
+                        let tx2 = Arc::clone(&tx);
+                        let cache2 = Arc::clone(cache);
+                        let shell = cfg.shell.clone();
+                        let deadline = Duration::from_millis(cfg.cmd_deadline_ms);
+                        tokio::spawn(async move {
+                            execute(tx2, cache2, &shell, deadline, id, action, payload).await;
+                        });
+                    }
+                    Some("hello_ok") => {} // late duplicate hello_ok; ignore
+                    Some("error") => eprintln!("[client] hub error frame: {v}"),
+                    Some(other) => eprintln!("[client] unknown frame type: {other}"),
+                    None => eprintln!("[client] frame without type: {v}"),
+                }
+            }
+        }
+    }
+}
+
+// --- tiny HTTP/1.1 GET (no reqwest: hub is plain HTTP on loopback) ----------
+
+async fn http_get_json(base: &str, path: &str, cn: &str) -> Result<Value, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported base: {base}"))?;
+    let (host, port_s) = rest.split_once(':').ok_or_else(|| format!("no port in base: {base}"))?;
+    let port: u16 = port_s.parse().map_err(|e| format!("bad port in {base}: {e}"))?;
+
+    let mut sock = tokio::net::TcpStream::connect((host, port))
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nx-client-cn: {cn}\r\nConnection: close\r\n\r\n"
+    );
+    sock.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut buf))
+        .await
+        .map_err(|_| "read timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let raw = String::from_utf8_lossy(&buf);
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).ok_or("no http body")?;
+    let head = raw.split("\r\n\r\n").next().unwrap_or("").to_ascii_lowercase();
+    let body_owned = if head.contains("transfer-encoding") && head.contains("chunked") {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    serde_json::from_str(&body_owned).map_err(|e| format!("bad json from {path}: {e}"))
+}
+
+fn dechunk(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    loop {
+        let Some((size_line, next)) = rest.split_once("\r\n") else { break };
+        let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else { break };
+        if size == 0 { break; }
+        if next.len() < size { break; }
+        out.push_str(&next[..size]);
+        rest = next;
+        if let Some(stripped) = rest.get(size..) { rest = stripped; }
+        if let Some(stripped) = rest.strip_prefix("\r\n") { rest = stripped; }
+    }
+    out
+}
+
+// --- main -------------------------------------------------------------------
+
+#[tokio::main]
+async fn main() {
+    let cfg_path = std::env::args().nth(1).unwrap_or_else(|| "./client.toml".into());
+    let cfg = match Config::load(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => { eprintln!("fatal: {e}"); std::process::exit(2); }
+    };
+    let cache = match Cache::open(&cfg.cache_path) {
+        Ok(c) => Arc::new(c),
+        Err(e) => { eprintln!("fatal: {e}"); std::process::exit(2); }
+    };
+    eprintln!(
+        "[client] start — hub {} device {} (cache: {})",
+        cfg.hub_url, cfg.device_id, cfg.cache_path
+    );
+
+    let mut backoff = BACKOFF_MIN; // exponential 1→60 s; reset after a real session
+    loop {
+        let lived = match run_session(&cfg, &cache).await {
+            Ok(()) => true,
+            Err(true) => false,   // handshake rejected: device/config problem
+            Err(false) => false,  // transport failure
+        };
+        if lived {
+            backoff = BACKOFF_MIN; // we were registered; a fresh disconnect starts short
+        }
+        eprintln!("[client] reconnecting in {backoff}s");
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
