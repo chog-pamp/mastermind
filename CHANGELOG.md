@@ -22,3 +22,10 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - [ ] Task 1.4d headless client daemon
 - [ ] Task 1.5 onboarding flow (absorbs wg.kranium.me)
 - [ ] Task 1.4 Caddy + mind.kranium.me exposure
+
+## 2026-12-01 — Task 1.1 COMPLETE (verified by hermes)
+
+- Fastify scaffold live: pm2 'mastermind' on 127.0.0.1:7020
+- SQLite (WAL) state: devices/acl/commands/config tables, devices.json bootstrapped, restart-safe
+- Auth: mTLS-first hook (x-client-cn placeholder until Caddy cert pass-through), MIND_TOKEN bearer as webhook fallback only
+- Verified: /health ok, /devices 3 devices, no-auth 403, restart no duplicate import
