@@ -12,6 +12,7 @@
 - **Frontend: React SPA** served by the Fastify backend (server-rendered EJS was an option, now dropped). API-first so a future **React Native app** reuses the same endpoints.
 - **Auth: per-device mTLS client certificates.** No id/token EVER in requests — a leaked bearer on an unsafe network must not compromise the fleet. Caddy verifies client certs; mastermind maps cert CN to device. One cert revocable, fleet unaffected. Secrets visible only at enrollment (WG QR + cert download over the onboarding TLS session). Legacy bearer MIND_TOKEN retained ONLY for server-to-server webhooks (PhoneBox has no cert store).
 - **State: SQLite (better-sqlite3)** — devices, peers, ACLs, command log. devices.json retired as inventory (kept only as a bootstrap import source).
+- **Clients: NATIVE EVERYWHERE (leo, 2026-12-01).** Android = Kotlin + Jetpack Compose; desktop (Linux/Windows) = Tauri v2 (~10 MB native shell, not Electron); shared **Rust core crate** = protocol client + offline cache + pairing, used by every platform. Each client keeps a local SQLite cache (calendar/schedule, device status, file indexes) rendered offline; refreshed on reconnect. Files ride Syncthing. React SPA demoted to optional web fallback, not the primary surface. Motivation: real remote-desktop protocols without browser sandbox limits + true offline capability.
 
 **Panel-vs-phone differentiation:** the control plane treats devices by `role` — `satellite` (docked, agent-free PhoneBox via HA/webhooks, biometric-gated) vs `phone` (fully controllable: bridge, scrcpy, Tasker). The panel device is CONFIGURABLE in devices.json (default Samsung); if the Huawei is docked instead, its **IR blaster** becomes a first-class `tv_power` capability on the docked panel.
 
@@ -208,6 +209,14 @@ Run: caddy validate, restart caddy, then `curl -sI https://mind.kranium.me/healt
 **Step 4:** Shevery integration: privileged ADB actions go through Shevery's shell API (Shevery is already active on the Pixel — first dogfood target).
 **Step 5:** Verify on the Pixel: connect over VPN → dashboard shows it online → fire a test intent → ack received.
 
+### Task 1.4c: Shared Rust core crate + desktop client (Tauri) ⭐
+**Objective:** One protocol implementation for ALL clients. The Kotlin app embeds the core via JNI (or mirrors it — decide at build time); desktop clients are Tauri v2 shells over the same Rust core.
+
+**Step 1:** `~/homelab/mastermind/core/` — Rust crate: WS protocol client, mTLS identity handling, offline cache (SQLite via rusqlite), sync queue with retry.
+**Step 2:** Tauri v2 desktop app (Linux first — it runs on the rig and your workstation): device list, command buttons, offline-cached schedule/files viewer.
+**Step 3:** Offline acceptance test: airplane-mode the desktop → schedule still renders from cache; reconnect → cache refreshes.
+**Step 4:** Verify + commit.
+
 ### Task 1.5: Device onboarding = WireGuard onboarding (wg.kranium.me absorbed) ⭐ TOP PRIORITY
 **Objective:** leo's decision — retire the wg-easy UI as a separate surface. Mastermind's device onboarding flow CREATES the WireGuard peer. One onboarding = device enrolled in VPN + control plane + inventory at once.
 
@@ -226,7 +235,7 @@ Run: caddy validate, restart caddy, then `curl -sI https://mind.kranium.me/healt
 ### Task 2.0: Computer-control surface (phones → computers) ⭐
 **Objective:** leo's clarification (2026-12-01): phones must control COMPUTERS too. The interface already exists — the Mastermind dashboard is a React SPA that installs as a PWA on any phone; computer actions ride the same hub API in reverse.
 
-**Step 1:** Dashboard PWA: add manifest + service worker so `mind.kranium.me` installs fullscreen on phones (icons, theme). The phone-side control interface = this PWA — no separate app.
+**Step 1 (revised per native-everywhere decision):** phone-side control surface = the native Android client's control tab (Task 1.4b/1.4c core), NOT a PWA. Optional web fallback dashboard may still exist for emergencies, but it is not the primary interface.
 **Step 2:** Computer device entries in inventory (`kind: computer`): rig (commands are local — shutdown/reboot/services via systemd, PIN-gated), desktop workstation (SSH-over-VPN exec or a tiny agent later), skol-laptop (via its tunnel).
 **Step 3:** Routes: `POST /cmd/<computer>/shutdown|reboot|restart-service|rustdesk-open` — rig actions local, remote computers via SSH from the rig. RustDesk deep-link opens a screen-control session on the phone (Task 2.4).
 **Step 4:** Verify: from the Pixel PWA, restart a pm2 service on the rig and open a RustDesk session to the rig. Commit.
