@@ -49,3 +49,12 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - GET /health/net: {total, online, reachable, probeable}.
 - VERIFIED live: pixel (10.8.0.2, real tunnel) wg_reachable=1; negative test with fake device wg_ip 10.255.255.1 → wg_reachable=0, then row deleted, counts back to {total:3, reachable:1, probeable:1}; restart-safe (same numbers after pm2 restart).
 - Deviation: migration numbered 003 (delegation said 002 — 002-command-bus.sql already exists).
+
+## 2026-12-01 — Task 1.3 COMPLETE (verified by hermes)
+
+- WG reachability prober live: ping-based wg_reachable per device (30s tick, max 3 concurrent, never touches WS-liveness)
+- Verified against the REAL Pixel peer: wg_reachable=1 with fresh last_probe; huawei/samsung (no wg_ip) correctly skip
+- Negative test passed: fake unreachable IP → 0 → cleaned up
+- GET /health/net: {total:3, online:0, reachable:1, probeable:1} — restart-safe
+- Deviations accepted: migration 003 (002 existed), probeable count added
+- Phase 1 server core now: scaffold + WS protocol + reachability = COMPLETE
