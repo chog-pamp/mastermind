@@ -58,3 +58,9 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - GET /health/net: {total:3, online:0, reachable:1, probeable:1} — restart-safe
 - Deviations accepted: migration 003 (002 existed), probeable count added
 - Phase 1 server core now: scaffold + WS protocol + reachability = COMPLETE
+
+## 2026-12-01 — Task 1.4d: first attempt died (provider timeout), RESUMED
+
+- Subagent hit z-ai/glm-5.3-flash provider timeout mid-build; partial work survived uncommitted: client/Cargo.toml + src/cache.rs (104L) + src/config.rs (82L)
+- Hermes verified the partial state (no main.rs yet, hub untouched), re-dispatched with resume-not-recreate instructions
+- Nothing else affected: hub healthy, tasks 1.1-1.3 verified complete
