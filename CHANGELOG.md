@@ -39,3 +39,13 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - Note: subagent status=failed was a REPORT truncation, not a build failure — all core work landed and verified
 - DECISION (leo, awake): Android client ships via GitHub Releases from day one (no debug-sideload loop)
 - Sweeper VERIFIED: pixel online:1 → client stopped → online:0 after ~90s. Task 1.2 fully complete.
+
+## Task 1.3 — WG reachability prober COMPLETE (verified by hermes)
+
+- Migration 003-add-wg-reachable.sql: devices.wg_reachable (INTEGER, 1/0/NULL) + devices.last_probe (ISO ts). NULL = not probeable (no wg_ip), distinct from 0 = probed dead. Applied idempotently at boot like 002.
+- Prober: every 30s one ICMP probe (ping -c1 -W2) per device with a wg_ip, max 3 concurrent pings; result + timestamp persisted. First tick 2s after boot so /health/net has data almost immediately.
+- Transport vs liveness separation held: prober NEVER touches `online`/last_seen — those stay the WS-heartbeat signals (huawei/samsung skip probing, keep NULL).
+- GET /devices now returns online, wg_reachable, last_seen, last_probe per device (SELECT * covers the new columns).
+- GET /health/net: {total, online, reachable, probeable}.
+- VERIFIED live: pixel (10.8.0.2, real tunnel) wg_reachable=1; negative test with fake device wg_ip 10.255.255.1 → wg_reachable=0, then row deleted, counts back to {total:3, reachable:1, probeable:1}; restart-safe (same numbers after pm2 restart).
+- Deviation: migration numbered 003 (delegation said 002 — 002-command-bus.sql already exists).

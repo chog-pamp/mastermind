@@ -7,6 +7,7 @@ import Fastify from 'fastify';
 import Database from 'better-sqlite3';
 import { WebSocket, WebSocketServer } from 'ws';
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +64,16 @@ function migrate002() {
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_commands_cmd_id ON commands(cmd_id)');
 }
+
+// Task 1.3: wg_reachable/last_probe columns (see migrations/003). Same
+// idempotent in-place pattern as migrate002 — the .sql file documents shape,
+// the pragma check is what actually runs at every boot.
+function migrate003() {
+  const cols = new Set(db.pragma('table_info(devices)').map(c => c.name));
+  if (!cols.has('wg_reachable')) db.exec('ALTER TABLE devices ADD COLUMN wg_reachable INTEGER');
+  if (!cols.has('last_probe'))   db.exec('ALTER TABLE devices ADD COLUMN last_probe TEXT');
+}
+migrate003();
 
 // Crash recovery: in-memory liveness is lost on restart — nothing is online.
 db.prepare('UPDATE devices SET online = 0').run();
@@ -271,7 +282,64 @@ setInterval(() => {
   }
 }, SWEEPER_EVERY).unref();
 
+// --- WireGuard reachability prober (Task 1.3) ------------------------------
+// Separate TRANSPORT check: ICMP one ping per wg_ip every PROBE_EVERY.
+// Never touches `online` — that stays the WS-heartbeat liveness signal.
+// Devices with wg_ip = NULL (huawei/samsung today) are skipped entirely and
+// keep wg_reachable = NULL (meaning "not probeable", distinct from 0 = dead).
+const PROBE_EVERY      = 30_000; // ms
+const PROBE_CONCURRENCY = 3;      // max simultaneous ping processes
+
+function pingOnce(ip) {
+  return new Promise(resolve => {
+    // -c1 one packet, -W2 2 s reply timeout; exit 0 = reachable
+    execFile('ping', ['-c1', '-W2', ip], { timeout: 5_000 }, (err) =>
+      resolve(!err || err.code === 0));
+  });
+}
+
+async function probeTick() {
+  const targets = db.prepare(
+    "SELECT id, wg_ip FROM devices WHERE wg_ip IS NOT NULL AND wg_ip != ''").all();
+  const results = new Map();
+  let cursor = 0;
+  async function worker() {
+    while (cursor < targets.length) {
+      const t = targets[cursor++];
+      results.set(t.id, (await pingOnce(t.wg_ip)) ? 1 : 0);
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(PROBE_CONCURRENCY, targets.length) }, worker));
+  const ts = nowIso();
+  const upd = db.prepare('UPDATE devices SET wg_reachable = ?, last_probe = ? WHERE id = ?');
+  const tx = db.transaction(() => {
+    for (const [id, ok] of results) upd.run(ok, ts, id);
+  });
+  tx();
+  app.log.info({ probes: [...results] }, 'wg probe tick');
+}
+
+setInterval(() => probeTick().catch(e => app.log.warn({ err: e.message }, 'probe tick failed')),
+  PROBE_EVERY).unref();
+// First tick shortly after boot so /health/net has real data almost immediately.
+setTimeout(() => probeTick().catch(e => app.log.warn({ err: e.message }, 'probe tick failed')),
+  2_000).unref();
+
 app.get('/health', async () => ({ ok: true }));
+
+// Network health summary (Task 1.3): online = WS heartbeat liveness,
+// reachable = ICMP probe of wg_ip. `probeable` = devices that carry a wg_ip
+// (huawei/samsung sit at NULL and are excluded from probing by design).
+app.get('/health/net', async () => {
+  const rows = db.prepare('SELECT online, wg_reachable, wg_ip FROM devices').all();
+  return {
+    total: rows.length,
+    online: rows.filter(r => r.online === 1).length,
+    reachable: rows.filter(r => r.wg_reachable === 1).length,
+    probeable: rows.filter(r => r.wg_ip).length,
+  };
+});
 
 app.get('/devices', { preHandler: deviceAuth }, async () =>
   db.prepare('SELECT * FROM devices').all()
