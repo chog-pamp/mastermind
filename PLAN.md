@@ -1,0 +1,387 @@
+# Kranium Mastermind — Three-Phone Control Plane Implementation Plan
+
+> **For Hermes:** Use subagent-driven-development skill to implement this plan task-by-task.
+
+**Goal:** Build a self-hosted device control plane on the kranium rig that unifies three Android phones (Pixel 11 Pro + Huawei Mate 20 Pro as daily phones, Samsung as an always-plugged-in desk satellite with AI voice + PhoneBox panel) into one Windows-Phone-Link-style system — device status, remote screen control, Tasker/script triggering, hotspot toggling, and AI assistant access — all inside leo's WireGuard VPN, zero third-party cloud.
+
+**Architecture:** Thin-server-over-fat-clients. The rig (Hermes + Fastify, per the house convention) owns the control plane: a Fastify `mastermind` service (`pm2 mastermind :7020`) that talks to phones through our OWN Android client app (Kotlin, WS protocol with per-device identity — Task 1.4b) plus Shevery/ADB for privileged actions, scrcpy for screen mirroring, wg-easy's WireGuard for reachability, and Home Assistant for IoT. The legacy Hermes bridge (:8766) remains Hermes-agent tooling only — not a mastermind dependency. PhoneBox runs on the Samsung as the *local* desk panel pointing its Home-Assistant/webhook widgets at the rig. No new cross-device sync protocol is built (ClipDeck PLAN.md already covers native clipboard/file sync); this plan is the *command* layer, ClipDeck is the *data* layer.
+
+**Tech Stack:** Fastify + pm2 (server), existing Hermes android relay bridge (WS, :8766), scrcpy + ADB over VPN (screen control), **Shevery** (Apache-2.0 Shizuku fork — watchdog-managed Shizuku + biometric gate + Device Owner support) on all three phones (Pixel currently runs stock Shizuku → migrate), PhoneBox in **agent-free HA/webhook mode** (panel device configurable, default Samsung), Home Assistant (IoT + phone sensors), WireGuard with client-to-client traffic enabled (flat L3 "mesh" — no extra mesh software).
+
+**Decisions (leo, 2026-12-01 — supersede earlier wording):**
+- **Frontend: React SPA** served by the Fastify backend (server-rendered EJS was an option, now dropped). API-first so a future **React Native app** reuses the same endpoints.
+- **Auth: per-device mTLS client certificates.** No id/token EVER in requests — a leaked bearer on an unsafe network must not compromise the fleet. Caddy verifies client certs; mastermind maps cert CN to device. One cert revocable, fleet unaffected. Secrets visible only at enrollment (WG QR + cert download over the onboarding TLS session). Legacy bearer MIND_TOKEN retained ONLY for server-to-server webhooks (PhoneBox has no cert store).
+- **State: SQLite (better-sqlite3)** — devices, peers, ACLs, command log. devices.json retired as inventory (kept only as a bootstrap import source).
+
+**Panel-vs-phone differentiation:** the control plane treats devices by `role` — `satellite` (docked, agent-free PhoneBox via HA/webhooks, biometric-gated) vs `phone` (fully controllable: bridge, scrcpy, Tasker). The panel device is CONFIGURABLE in devices.json (default Samsung); if the Huawei is docked instead, its **IR blaster** becomes a first-class `tv_power` capability on the docked panel.
+
+---
+
+## Phase 0 — Device Roles & VPN Enrollment (config, ~1 evening)
+
+### Task 0.1: Assign fixed WireGuard identities per device
+**Objective:** Every phone gets a stable 10.8.0.x identity so the control plane can address them deterministically.
+
+**Files:**
+- Create: `~/homelab/mastermind/devices.json`
+
+**Step 1: Write devices.json** (current known state: Pixel = 10.8.0.2)
+
+```json
+{
+  "pixel":   { "wg_ip": "10.8.0.2", "role": "phone", "shizuku": true },
+  "huawei":  { "wg_ip": "10.8.0.3", "role": "phone", "shizuku": "pending" },
+  "samsung": { "wg_ip": "10.8.0.4", "role": "satellite", "shizuku": "pending" }
+}
+```
+
+**Step 2: Create the peers in wg-easy UI** (`wg.kranium.me`, leo does the taps — hermes holds no wg admin creds by design)
+Verify from the rig: `docker exec wg-easy wg show | grep -c peer` → expected: ≥3 peers
+
+**Step 3: Commit**
+
+```bash
+cd ~/homelab/mastermind && git init && git add devices.json && git commit -m "feat: device inventory with VPN identity per phone"
+```
+
+### Task 0.2: Enroll Samsung + Huawei WireGuard peers
+**Objective:** All three phones reachable through the tunnel.
+
+**Step 1:** leo downloads configs from `wg.kranium.me` (one per device, named `samsung`, `huawei`).
+**Step 2:** leo imports each into the WireGuard app on that device and toggles on.
+**Step 3:** hermes verifies from the rig:
+Run: `ping -c 3 10.8.0.3 && ping -c 3 10.8.0.4`
+Expected: 3/3 packets from each. FAIL → check peer endpoint/handshake in the wg-easy UI.
+**Step 4:** Commit the device-inventory update (`shizuku` status flags).
+
+### Task 0.3: Shevery enrollment on all three phones
+**Objective:** Replace stock Shizuku with Shevery (HmnDev-Tech/shevery, Apache-2.0 Shizuku fork) so the Shizuku-dies-on-reboot problem is SOLVED, and so every phone carries a biometric-gated privilege layer.
+
+**Why Shevery over stock Shizuku (verified from repo):**
+- **ErrorProtect Watchdog & Starter Recovery** — auto-restarts the ADB/shell server after reboot; stock Shizuku needs manual re-arming per reboot (the exact pain leo flagged)
+- **Biometric/PIN master switch** with configurable timeouts + granular action protection — the security gate for the room-panel threat model (guests in the room)
+- **Device Owner mode (Dhizuku-compatible)** — DPM-assisted ADB makes the ADB server self-sustaining (no PC pairing dance after each reboot)
+- **Tasker plugin + intents reference docs** — native fit with the Tasker trigger architecture (Phase 2)
+- CI builds on every push (debug + release artifacts) — active, 1100+ commits, Android 16/17 targets
+
+**Step 1:** leo installs Shevery release APK on all three (F-Droid later if listed); enroll each phone's ADB server via wireless debugging pairing (leo already OK'd wireless-debugging pairing as a flow).
+**Step 2:** Pixel: uninstall/migrate stock Shizuku → point existing Shizuku-permission grants at Shevery's server process.
+**Step 3:** Samsung + Huawei: enroll Shevery; on the Samsung ALSO set Device Owner via ADB (`dpm set-device-owner`) since it is a dedicated satellite — this makes its ADB server fully self-sustaining.
+**Step 4:** Enable the biometric master switch on the Samsung panel profile (guests in the room = the threat); leave permissive on personal daily phones (leo's own hands).
+**Step 5:** Reboot-test each phone: verify Shevery server auto-recovered (ErrorProtect log) and mastermind commands still execute without manual re-pairing.
+Run: `curl -s -X POST http://127.0.0.1:7020/cmd/<device>/screenshot` after each reboot → expected: success.
+**Step 6:** Update devices.json `shizuku` fields to `shevery:true`; commit.
+
+### Task 0.4: Enable WireGuard client-to-client traffic (the "mesh" — done right)
+**Objective:** Phones can reach EACH OTHER (not just the rig) without running mesh software. leo asked whether a mesh VPN (Tailscale-style) would help — verdict: NO, it solves a routing problem we do not have. All peers already terminate on the rig; we just need the rig to forward peer→peer packets. The relay single-phone issue is bridge session state, NOT routing — mesh changes nothing there.
+
+**Step 1:** In wg-easy UI (leo taps): enable "client to client traffic allowed" (v14 setting; equivalent to accept-forwarding between wg peers).
+**Step 2:** Verify peer→peer: from the Pixel (10.8.0.2) `ping 10.8.0.4` (Samsung) — expected replies.
+**Step 3:** SECURITY NOTE: client-to-client means a compromised phone can probe other phones. Mitigation = per-peer ACLs are NOT in wg-easy v14 core; acceptable for personal fleet (all devices are leo's, all behind his X25519 per-peer keys). Revisit only if a device leaves his control.
+**Step 4:** Commit inventory note.
+
+---
+
+## Phase 1 — Mastermind Server (the control plane, ~1 weekend)
+
+### Task 1.1: Scaffold the Fastify mastermind service
+**Objective:** Minimal pm2-managed server with device inventory + health endpoint.
+
+**Files:**
+- Create: `~/homelab/mastermind/server.mjs`
+- Create: `~/homelab/mastermind/package.json`
+
+**Step 1: package.json**
+
+```json
+{ "name": "mastermind", "type": "module",
+  "dependencies": { "fastify": "^4", "ws": "^8" } }
+```
+
+**Step 2: server.mjs** (mastermind API — reads devices.json, exposes /devices, /health)
+
+```js
+import Fastify from 'fastify';
+import { readFileSync } from 'node:fs';
+const app = Fastify({ logger: true });
+const devices = JSON.parse(readFileSync('./devices.json', 'utf8'));
+
+app.get('/devices', async () =>
+  Object.entries(devices).map(([id, d]) => ({ id, ...d })));
+
+app.get('/health', async () => ({ ok: true }));
+
+const start = async () => { await app.listen({ port: 7020, host: '127.0.0.1' }); };
+start();
+```
+
+**Step 3: Run + verify**
+Run: `cd ~/homelab/mastermind && npm i && pm2 start server.mjs --name mastermind && sleep 2 && curl -s http://127.0.0.1:7020/health`
+Expected: `{"ok":true}`
+
+**Step 4: Commit**
+
+```bash
+git add server.mjs package.json && git commit -m "feat: mastermind scaffold"
+```
+
+### Task 1.2: Command bus (Mastermind WS protocol — our own client app)
+**Objective:** mastermind speaks its OWN WebSocket protocol to the Mastermind Android client (Task 1.4b) — server keeps Map<deviceId, socket>, one WS endpoint, N devices. The legacy Hermes bridge (:8766) stays Hermes-agent-only, untouched.
+
+**Files:**
+- Modify: `~/homelab/mastermind/server.mjs`
+- Test: `~/homelab/mastermind/test/relay.test.mjs`
+
+**Step 1: Write failing integration probe**
+
+```js
+// test/relay.test.mjs  (node --test test/)
+import { test } from 'node:test';
+import assert from 'node:assert';
+test('relay reachable', async () => {
+  const r = await fetch('http://127.0.0.1:8766/ping', { headers: { Authorization: `Bearer ${process.env.ANDROID_BRIDGE_TOKEN}` } });
+  assert.equal(r.status, 200);
+});
+```
+
+Run: `cd ~/homelab/mastermind && ANDROID_BRIDGE_TOKEN=$(grep ANDROID_BRIDGE_TOKEN ~/homelab/infra/.env | cut -d= -f2) node --test test/relay.test.mjs`
+Expected: FAIL if the token path differs — fix the path, then PASS.
+
+**Step 2: Add relay proxy route in server.mjs**
+
+```js
+const BRIDGE = 'http://127.0.0.1:8766';
+const BRIDGE_TOKEN = process.env.ANDROID_BRIDGE_TOKEN;
+app.post('/cmd/:device/:action', async (req, reply) => {
+  const body = req.body ?? {};
+  const r = await fetch(`${BRIDGE}/${req.params.action}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json',
+               Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    body: JSON.stringify({ device: req.params.device, ...body })
+  });
+  reply.code(r.status).send(await r.json().catch(() => ({})));
+});
+```
+
+NOTE: the relay currently serves ONE paired phone at a time. Device multiplexing is a Phase 3 task (relay protocol extension, or pragmatic fix: one relay instance per phone on separate ports). Until then, `/cmd/:device` returns 409 when device is not the active-bridge device. Write that guard.
+
+**Step 3: Verify**
+Run: `curl -s -X POST http://127.0.0.1:7020/cmd/pixel/screenshot -H 'content-type: application/json' -d '{}'`
+Expected: JSON from bridge (screenshot path) or 409 with reason. Commit.
+
+### Task 1.3: Status heartbeat from each phone
+**Objective:** mastermind knows which phones are online right now.
+
+**Files:**
+- Modify: `~/homelab/mastermind/server.mjs`
+
+**Step 1:** Add a ping-prober that pings each `wg_ip` every 30 s and caches liveness in memory; expose it at `GET /devices` (adds `online: true/false`).
+**Step 2:** Verify: with only the Pixel's VPN on, `curl -s http://127.0.0.1:7020/devices | python3 -m json.tool` → pixel `online: true`, others false.
+**Step 3:** Commit.
+
+### Task 1.4: Expose mastermind through Caddy + Pi-hole pin
+**Objective:** Reachable as `mind.kranium.me`, still VPN/LAN-only by split-DNS.
+
+**Step 1:** Add the Caddy block (same own-auth convention as Immich/Odysseus — bearer token is the gate):
+
+```
+mind.kranium.me {
+  reverse_proxy 127.0.0.1:7020
+}
+```
+
+Add `MIND_TOKEN` to `~/homelab/mastermind/.env` (chmod 600) and a bearer check in server.mjs.
+**Step 2:** Validate + restart Caddy (the rig's custom caddy image with the cloudflare module — the one that needed the CF token env last time).
+Run: caddy validate, restart caddy, then `curl -sI https://mind.kranium.me/health -H "Authorization: Bearer $MIND_TOKEN"` → 200. Without token → 401.
+**Step 3:** Add `mind` to the Pi-hole pins via the pihole-pin-all.py flow (stop FTL → edit toml → start).
+**Step 4:** Commit.
+
+### Task 1.4b: Mastermind Android client app (replaces the Hermes Bridge dependency) ⭐
+**Objective:** leo's decision (2026-12-01): the Hermes Bridge app is Hermes-agent tooling, NOT installed on the Pixel and not part of Mastermind. Mastermind gets its OWN Android client — which natively solves the relay single-seat problem (device ID travels in the WS handshake; server keeps a Map of deviceId→socket instead of one global session).
+
+**Stack decision:** Native **Kotlin + Jetpack Compose** (aligned with the ClipDeck research: F-Droid policy, foreground-service battery rules, native clipboard/ADB APIs — no RN/Electron wrappers). WebSocket to `mind.kranium.me` over WireGuard with mTLS client cert from onboarding.
+
+**Step 1: MVP scope (commands inbound):** ping/heartbeat, screenshot (MediaProjection), send Android intent (Tasker bridge = free hotspot automation), toast/notify (ack feedback), run as foreground service with persistent notification (survives doze), auto-reconnect with backoff.
+**Step 2: MVP scope (events outbound):** heartbeat (battery, charging, screen state), command acks/results.
+**Step 3: Deferred (later tasks):** accessibility-service screen reads, clipboard sync (Android 10+ foreground-only constraint per ClipDeck plan), scrcpy-equivalent mirroring, file inbox.
+**Step 4:** Shevery integration: privileged ADB actions go through Shevery's shell API (Shevery is already active on the Pixel — first dogfood target).
+**Step 5:** Verify on the Pixel: connect over VPN → dashboard shows it online → fire a test intent → ack received.
+
+### Task 1.5: Device onboarding = WireGuard onboarding (wg.kranium.me absorbed) ⭐ TOP PRIORITY
+**Objective:** leo's decision — retire the wg-easy UI as a separate surface. Mastermind's device onboarding flow CREATES the WireGuard peer. One onboarding = device enrolled in VPN + control plane + inventory at once.
+
+**Step 1:** mastermind adds `POST /onboard/device {name, role}` → calls wg-easy's API (wg-easy v14 REST, session cookie or API key from `~/homelab/wg-easy/.env`) to create the peer, returns the client config + QR (render server-side, qrcode npm pkg) — leo never opens wg.kranium.me again.
+**Step 2:** The onboarding payload also generates the device's scoped `MIND_TOKEN` and writes it into devices.json with role + wg_ip (next free 10.8.0.x).
+**Step 3:** Verify: POST → scan QR on a phone → tunnel up (wg show) → device appears in GET /devices with online status. One flow, end to end.
+**Step 4:** Deprecate: remove the `wg.kranium.me` Caddy block + DNS record after onboarding flow proves out (keep `vpn.kranium.me` — that is the tunnel endpoint, NOT the admin UI; it stays).
+**Step 5:** Commit.
+
+**NOTE:** This task makes Phase 0 Task 0.1/0.2 partially manual-run-once (the first three phones can still be enrolled by hand OR through this flow — prefer through this flow so it is dogfooded immediately).
+
+---
+
+## Phase 2 — Remote Control Features (~1 weekend)
+
+### Task 2.1: Screen control — scrcpy over VPN
+**Objective:** Mirror + control any phone's screen from the rig.
+
+**Files:**
+- Create: `~/homelab/mastermind/scripts/scrcpy-connect.sh`
+
+**Step 1: Script** (wireless debugging over wg; per-phone Shizuku/ADB grants handled at enrollment)
+
+```bash
+#!/usr/bin/env bash
+# usage: scrcpy-connect.sh <10.8.0.x> [pair-port pair-code]
+IP=$1
+if [ -n "$2" ]; then adb pair "$IP:$2"; fi
+adb connect "$IP:5555"
+exec scrcpy -s "$IP:5555" --window-title "kranium-$IP"
+```
+
+Run: `sudo apt install -y scrcpy adb` first.
+**Step 2:** Verify against the Pixel (leo enables Wireless debugging, gives pair port+code on demand):
+Run: `bash scripts/scrcpy-connect.sh 10.8.0.2 <port> <code>`
+Expected: scrcpy window shows the Pixel. Commit.
+
+### Task 2.2: Tasker/automation trigger endpoint
+**Objective:** mastermind can fire Tasker events / Android intents on a phone.
+
+**Files:**
+- Modify: `~/homelab/mastermind/server.mjs`
+
+**Step 1:** Add `/cmd/:device/tasker` → bridge `send_intent` with `{ action: 'net.dinglisch.android.tasker.EVENTS.<EVENT>' }` — leo registers the matching Tasker event profile per phone.
+**Step 2:** Verify: create a Tasker profile on the Pixel that shows a notification when the event fires; POST to `/cmd/pixel/tasker`; expected: notification appears. Commit.
+**NOTE:** Huawei without Google services still runs Tasker fine; verify intent delivery per device during the Task 0.2 follow-up.
+
+### Task 2.3: Mobile hotspot toggle + device actions
+**Objective:** One-button hotspot/ap-mode toggles per phone.
+
+**Step 1:** Tasker profiles on each phone: "Hotspot On/Off" listening for the mastermind intent.
+**Step 2:** Panel buttons call `POST /cmd/<device>/tasker {action: HOTSPOT_ON}`.
+**Step 3:** Verify the hotspot actually enables on the Pixel; note any Samsung/Huawei OEM restrictions (Samsung OneUI restricts hotspot automation without an ADB grant — document, do not hack around). Commit.
+
+### Task 2.4: Remote desktop to rig servers/laptops
+**Objective:** From any phone, jump into RustDesk for the rig or a laptop.
+
+**Step 1:** No code — install the RustDesk Android client on all three, pre-configure rig ID + password (RustDesk is already self-hosted per vault).
+**Step 2:** Add a mastermind `/launch/:device/:app` deep-link route (bridge `open_url` with `rustdesk://connection/new/<id>`).
+**Step 3:** Verify from the Pixel over VPN. Commit.
+
+---
+
+## Phase 3 — Samsung Satellite Station (~1 weekend + hardware order)
+
+### Task 3.1: Samsung always-on station setup
+**Objective:** Samsung becomes a docked, always-on desk node.
+
+**Step 1:** Settings: keep plugged in, disable battery optimization for bridge + PhoneBox + Termux, enable "Stay awake while charging" (developer options), screen timeout 30 min or always-on with dark theme.
+**Step 2:** Enroll in wg (Task 0.2) and Syncthing folders per the ClipDeck plan.
+**Step 3:** Verify the phone survives 24 h without dying → `ping 10.8.0.4` over 24 h or an HA uptime sensor. Commit.
+
+### Task 3.2: PhoneBox desk panel — agent-free mode (decision: no Linux agent)
+**Objective:** PhoneBox running WITHOUT its desktop agent. leo weighed using PhoneBox's Linux agent vs building his own PhoneBox — verdict: NEITHER. PhoneBox's HA-widget + webhook mode works agent-free, and the control plane already treats panel-devices (`role: satellite`) differently from regular phones. Zero wheel reinvention; if PhoneBox later proves limiting, the agent-free integration surface means our own panel app is a clean swap, not a rewrite.
+
+**Step 1:** Install PhoneBox on the docked panel device (default: Samsung — configurable; if the Huawei is docked instead, it gains the TV controls below).
+**Step 2:** Configure PhoneBox to HA widgets → `home.kranium.me` and webhooks → `mind.kranium.me` (agent-free paths only; skip the PC-monitoring widgets that require the desktop agent).
+**Step 3:** Verify: HA toggles + webhook actions render and fire from the panel. Commit.
+
+### Task 3.3: Panel security gate (the guest problem)
+**Objective:** A guest in leo's room must not be able to power off the homelab via the docked panel.
+
+**Step 1:** mastermind server: classify commands by destructive-ness — `DESTRUCTIVE_ACTIONS = ['shutdown', 'reboot', 'wg_down', 'wipe', 'hostoff']` etc.; these require a fresh PIN/nonce issued via the biometric/PIN gate.
+**Step 2:** Samsung: Shevery biometric master switch ON (Task 0.3); panel PIN prompt = Shevery's gate + mastermind's own short-lived action token (60 s TTL) so a stolen token ≠ standing power.
+**Step 3:** Non-destructive actions (status readouts, lights, music, TV on) stay un-gated — the panel stays USEFUL for guests/ambient use.
+**Step 4:** Verify: destructive POST without token → 403; with expired token → 403; with fresh token → 200. Commit.
+
+### Task 3.4: TV control via IR blaster (Huawei capability)
+**Objective:** Remote TV on/off — leo's reason to consider the Huawei as the panel.
+
+**Step 1:** mastermind adds a `tv_power` action routed to whichever device is docked as panel and has an IR blaster (Huawei: `com.mediatek.ir` / OEM IR service via bridge intent; Samsung has NO IR blaster — document this as THE reason the panel-device choice matters).
+**Step 2:** Tasker profile on Huawei: "IR TV Power" intent handler; expose in mastermind as `/cmd/<panel>/tv_power`.
+**Step 3:** Verify: TV toggles from the panel (and via PhoneBox webhook). Commit. NOTE: keep the Huawei registered as `role: phone` with capability `ir` — panel device is whoever is DOCKED, not a hardware property.
+
+### Task 3.5: AI voice satellite (Hermes voice, room-mode)
+**Objective:** Samsung runs the existing Hermes voice PWA full-screen as a room assistant.
+
+**Step 1:** Install the Alfred/voice PWA (hermes-dashboard :9119 voice surface — STT gpt-4o-mini-transcribe, TTS edge sv-SE-Mattias) as a PWA on the Samsung, full-screen kiosk mode.
+**Step 2:** Verify wake → STT → response loop over LAN (the satellite is always home; VPN is only for remote reach).
+**Step 3:** Commit config notes to the vault (no secrets).
+
+---
+
+## Phase 4 — IoT via Home Assistant (~parallel track)
+
+### Task 4.1: HA integration surface
+**Objective:** New IoT devices land in HA; mastermind and PhoneBox both surface them.
+
+**Step 1:** Confirm HA is reachable at `home.kranium.me` (already in the Pi-hole pins).
+**Step 2:** For each new IoT device: adopt into HA (Zigbee/WiFi per hardware — defer the hardware choice to purchase time; NOTE leo owns no cameras and Frigate is permanently retired — do not propose cameras).
+**Step 3:** Add a mastermind `/ha/:entity/:service` proxy route → HA REST API (token in `~/homelab/mastermind/.env`).
+**Step 4:** Verify a toggle round-trip from a phone. Commit.
+
+---
+
+## Phase 5 — Hardening & Docs
+
+### Task 5.0: Pi-hole becomes local-only under the mastermind network ⭐ TOP PRIORITY
+**Objective:** leo's decision — Pi-hole gets absorbed into the mastermind trust boundary. Devices that are onboarded (VPN peer + MIND_TOKEN) get Pi-hole DNS + its split-DNS pins; untrusted LAN/guest devices do NOT get the pins.
+
+**Step 1:** Verify current state: Pi-hole listens on :53 LAN-wide today (that is how the hairpin pins reach the router-DNS devices). The pins (32 kranium subdomains → 192.168.0.81) are what make the LAN work WITHOUT hairpin NAT — so FULL local-only (bind :53 to wg0 only) would break LAN devices that use the router as resolver. HONEST NOTE: full absorption requires either (a) router DHCP DNS → 192.168.0.81 so every LAN device is on Pi-hole anyway, or (b) accept pins stay LAN-readable (they only resolve kranium.me — harmless to guests) while Pi-hole's ADMIN surface (per leo) goes VPN/LAN-local.
+**Step 2:** Implement (b) now, (a) later: Pi-hole admin UI (`pihole.kranium.me`, :8080) — remove from public Caddy exposure, gate behind MIND_TOKEN proxy route (`mind.kranium.me/pihole/*` → 127.0.0.1:8080 with token check) OR keep pihole.kranium.me but wire it to Authentik-gate like wg UI. DNS :53 stays serving (it is not a web surface; blocking ads for the LAN is a feature, not a leak).
+**Step 3:** mastermind exposes Pi-hole as a first-class integration: `GET /pihole/stats` (query volume, block %, top blocked), `POST /pihole/toggle {state}` (5-min disable for debugging), and the per-device DNS assignment (VPN peers already get 192.168.0.81 via WG_DEFAULT_DNS — verified live).
+**Step 4:** Future task when router DNS is switched (blocked on leo's router access): DHCP DNS → Pi-hole for the whole LAN, then remove the router-resolver caveat entirely.
+**Step 5:** Verify: pihole stats round-trip through mastermind API; toggle works; admin surface requires the gate; regular DNS + ad-blocking unaffected.
+**Step 6:** Commit.
+
+
+### Task 5.1: Secrets & access audit
+**Step 1:** All tokens in `.env` chmod 600; no secrets in chat; vault note `1-wiki/operations/mastermind.md` updated (hermes may edit 1-wiki per the standing rule, logged in 2-digest).
+**Step 2:** Verify: `grep -c MIND_TOKEN ~/homelab/mastermind/.env` → 1, and `stat -c %a ~/homelab/mastermind/.env` → 600.
+
+### Task 5.2: Update script tier
+**Step 1:** Add `mastermind` to the auto tier in `~/homelab/ops/compose-update.sh` inventory (it is pm2, not compose — add a pm2-restart healthcheck line instead of a compose pull).
+**Step 2:** Verify next Sunday 05:30 report includes mastermind.
+
+---
+
+## Key Risks (honest)
+- **Relay bridge is single-device** — UNCHANGED by mesh VPN (the bottleneck is bridge session state, not routing; Task 0.4 kills the mesh detour). Pragmatic fix stands: one relay instance per phone on different ports (~30 lines), command bus fans out by device.
+- **Shevery is a fork of stock Shizuku** — power without the ecosystem trust stock Shizuku has. It is Apache-2.0, 1100+ commits, CI-built, and solves leo's two named pains (reboot death, guest security). Risk accepted deliberately; rollback = stock Shizuku APK, same protocol.
+- **Samsung/Huawei OEM restrictions** on hotspot automation and background clipboard reads (Android 10+ constraint documented in the ClipDeck plan) — Shevery's DPM-assisted ADB on the Samsung mitigates the worst; Huawei intent delivery must be verified per Task 2.2.
+- **Client-to-client VPN traffic** widens lateral surface between phones — acceptable while all devices are leo's; revisit with per-peer ACLs if that changes.
+- **Panel PIN gate** protects destructive actions, not the screen itself — the docked Samsung's SCREEN is still touchable by anyone in the room; Shevery's biometric gate covers privileged apps, but ambient info widgets are readable by design. If that ever matters, add a proximity/wake-gate later (YAGNI now).
+- **Sefirah is inspiration, not adoption** — its Windows companion would put the control plane on a Windows box, against the architecture. We take its ADB/Shizuku clipboard approach into the existing bridge instead.
+
+---
+
+## Phase 6 — Umbrella integrations (Mastermind orchestrates, never absorbs) ⭐ TOP PRIORITY at device-onboarding time
+**Objective:** leo's decision — Mastermind is the SUITE: device management + DNS ad blocking + data sync + VPN, one dashboard. Existing engines keep their own state; Mastermind reads their APIs and issues commands. These tasks are the top priority the moment device onboarding (Task 1.5) works — a new device's first screen should already show its whole life: VPN, DNS, sync, backups.
+
+### Task 6.1: WireGuard status surface
+**Step 1:** mastermind reads wg-easy's API: per-peer handshake age, transfer totals, online/offline → rendered per device on the dashboard (merges with the heartbeat from Task 1.3).
+**Step 2:** Verify: a peer toggles VPN off → its card flips to offline within one poll interval. Commit.
+
+### Task 6.2: Pi-hole dashboard surface
+**Step 1:** Consume the Task 5.0 API routes: live query volume, block %, top-blocked list, quick-disable button (PIN-gated if destructive per Task 3.3 classification — it is NOT destructive, stays un-gated).
+**Step 2:** Per-device DNS view: which peers use Pi-hole (all of them via WG_DEFAULT_DNS).
+**Step 3:** Verify: numbers match Pi-hole's own UI. Commit.
+
+### Task 6.3: Sync/backup health surface
+**Step 1:** Syncthing REST (localhost:8384): folder connection states + last-sync times per device → device cards show "synced 2 min ago" / "stalled".
+**Step 2:** Immich API: last backup timestamp per device (API key in `~/homelab/mastermind/.env`).
+**Step 3:** Vaultwarden backup check: newest file age in `~/homelab/vaultwarden/backup/` (local read — it is the rig's own disk).
+**Step 4:** Verify: introduce a stalled folder → card shows stalled; restore → green. Commit.
+
+### Task 6.4: Unified device onboarding screen
+**Step 1:** One page at `mind.kranium.me/onboard`: enter device name + role → generates in ONE response: WireGuard QR (Task 1.5), MIND_TOKEN, Syncthing folder invites (auto-accept watcher already live), and enrollment checklist (Shevery install, bridge pairing code, Immich app sign-in).
+**Step 2:** Verify: enroll a fresh device end-to-end in under 5 minutes using only this screen. Commit.
+
+---
+
+## Out of scope
+- Native clipboard/file sync → ClipDeck PLAN.md (separate track, Rust core)
+- Immich/Vaultwarden/Syncthing TRANSPORTS stay as the engines; Mastermind only surfaces their status (Task 6.3) — never re-implements them
+- Email/calendar → MXroute track
+- Router DHCP DNS change → blocked on leo's router access (Task 5.0 step 4)
