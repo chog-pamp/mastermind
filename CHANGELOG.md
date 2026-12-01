@@ -74,3 +74,13 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - VERIFIED live: (a) rig online:1 within 3s of start; (b) POST /cmd/rig/shell "echo hello-from-rust" → status:acked, stdout "hello-from-rust"; (c) node test/ws-client.mjs pixel SIMULTANEOUSLY → pixel AND rig both online:1, rig ping acked {pong}; (d) kill rust client → rig online:0 at last_hb+90s (sweeper, confirmed ~58s after kill); (e) pm2 status → acked exit:0 with 4KB truncation kicking in; unknown action reboot → status:failed, error "unsupported action: reboot"; (f) reconnect backoff against dead port: 1s → 2s → 4s.
 - Build: cargo build clean (2 dead_code warnings: cache device_count/command_count reserved for the 1.4c GUI).
 - Daemon left running against the local hub; not yet pm2-managed (production service + install step belongs to a later packaging task).
+
+## 2026-12-01 — Task 1.4d COMPLETE (verified by hermes) 🎉
+
+- HEADLESS RUST CLIENT DAEMON live: client/ crate (tokio + tungstenite + rusqlite), main.rs ~300L speaking PROTOCOL.md v1 exactly
+- Verified by hermes against live state: rig device online:1, POST /cmd/rig/shell {echo} → acked, stdout "verified-by-hermes" returned through the full loop
+- TWO SIMULTANEOUS CLIENTS proven (rust daemon + node test client both online) — the device-Map kills the single-seat relay problem structurally
+- All command actions verified: ping/shell/pm2 (allowlist + 4KB truncation)/unknown→ok:false; offline sweep after kill; reconnect backoff 1s→2s→4s observed; cache.db persists devices+commands
+- rig added to inventory (kind=computer, migration 004)
+- Daemon left RUNNING as the first live Mastermind client (debug build, proc owned by hermes) — pm2 packaging later
+- The dogfood loop is now OPEN: Pixel phone client (1.4b) is the only missing piece to control the rig from the phone
