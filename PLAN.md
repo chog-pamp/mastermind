@@ -12,7 +12,7 @@
 - **Frontend: React SPA** served by the Fastify backend (server-rendered EJS was an option, now dropped). API-first so a future **React Native app** reuses the same endpoints.
 - **Auth: per-device mTLS client certificates.** No id/token EVER in requests — a leaked bearer on an unsafe network must not compromise the fleet. Caddy verifies client certs; mastermind maps cert CN to device. One cert revocable, fleet unaffected. Secrets visible only at enrollment (WG QR + cert download over the onboarding TLS session). Legacy bearer MIND_TOKEN retained ONLY for server-to-server webhooks (PhoneBox has no cert store).
 - **State: SQLite (better-sqlite3)** — devices, peers, ACLs, command log. devices.json retired as inventory (kept only as a bootstrap import source).
-- **Clients: NATIVE EVERYWHERE (leo, 2026-12-01).** Android = Kotlin + Jetpack Compose; desktop (Linux/Windows) = Tauri v2 (~10 MB native shell, not Electron); shared **Rust core crate** = protocol client + offline cache + pairing, used by every platform. Each client keeps a local SQLite cache (calendar/schedule, device status, file indexes) rendered offline; refreshed on reconnect. Files ride Syncthing. React SPA demoted to optional web fallback, not the primary surface. Motivation: real remote-desktop protocols without browser sandbox limits + true offline capability.
+- **Clients: NATIVE EVERYWHERE (leo, 2026-12-01).** Android = Kotlin + Jetpack Compose; desktop (Linux/Windows) = Tauri v2 (~10 MB native shell, not Electron); shared **Rust core crate** = protocol client + offline cache + pairing, used by every platform. **HEADLESS client (leo, 2026-12-01): the Rust core as a daemon — installable on the rig or any VPS; it is the FIRST live client and the desktop GUI is just headless + Tauri later.** Each client keeps a local SQLite cache (calendar/schedule, device status, file indexes) rendered offline; refreshed on reconnect. Files ride Syncthing. React SPA demoted to optional web fallback, not the primary surface. Motivation: real remote-desktop protocols without browser sandbox limits + true offline capability.
 
 **Panel-vs-phone differentiation:** the control plane treats devices by `role` — `satellite` (docked, agent-free PhoneBox via HA/webhooks, biometric-gated) vs `phone` (fully controllable: bridge, scrcpy, Tasker). The panel device is CONFIGURABLE in devices.json (default Samsung); if the Huawei is docked instead, its **IR blaster** becomes a first-class `tv_power` capability on the docked panel.
 
@@ -216,6 +216,15 @@ Run: caddy validate, restart caddy, then `curl -sI https://mind.kranium.me/healt
 **Step 2:** Tauri v2 desktop app (Linux first — it runs on the rig and your workstation): device list, command buttons, offline-cached schedule/files viewer.
 **Step 3:** Offline acceptance test: airplane-mode the desktop → schedule still renders from cache; reconnect → cache refreshes.
 **Step 4:** Verify + commit.
+
+### Task 1.4d: Headless client (Rust core daemon) ⭐ — FIRST live client
+**Objective:** leo's decision (2026-12-01): a headless client, installable anywhere (rig, VPS). It is the Rust core as a systemd daemon — same protocol, same offline cache, zero GUI. Desktop clients (1.4c) are later just this daemon + Tauri interface.
+
+**Step 1:** `core/` builds TWO artifacts: `mastermind-client` (headless daemon binary) + the library the Tauri shell embeds. Daemon config: enrollment cert + hub URL + device name, in `/etc/mastermind/client.toml` (chmod 600).
+**Step 2:** First deployment target = THE RIG ITSELF (headless — the dogfood party): install as `mastermind-client.service`, enroll it, it appears on the dashboard as device `rig`.
+**Step 3:** Command surface (headless-appropriate): shell exec (PIN-gated), pm2 service restart, wg/pihole quick actions, file-drop notice. Screenshot/media actions = not-applicable, omitted by capability.
+**Step 4:** THE TEST (before any GUI exists): Pixel phone client → hub → rig headless client executes → ack returns to the phone. Full loop proven with zero GUI code.
+**Step 5:** Verify + commit.
 
 ### Task 1.5: Device onboarding = WireGuard onboarding (wg.kranium.me absorbed) ⭐ TOP PRIORITY
 **Objective:** leo's decision — retire the wg-easy UI as a separate surface. Mastermind's device onboarding flow CREATES the WireGuard peer. One onboarding = device enrolled in VPN + control plane + inventory at once.
