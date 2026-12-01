@@ -16,7 +16,9 @@ process.loadEnvFile(); // .env — MIND_TOKEN lives here, never in code
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7020);
-const HOST = process.env.HOST || '127.0.0.1';
+// Default binds all interfaces so VPN peers can reach the hub directly (wg0 10.8.0.1).
+// The auth hook still gates everything — bind host is NOT the security boundary.
+const HOST = process.env.HOST || '0.0.0.0';
 
 // Protocol constants — mirrored in docs/PROTOCOL.md, do not change casually.
 const PROTO_VERSION = 1;
