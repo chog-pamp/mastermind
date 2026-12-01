@@ -1,10 +1,13 @@
-// mastermind — control plane scaffold (Task 1.1)
-// Fastify + better-sqlite3, pm2-managed, 127.0.0.1:7020.
+// mastermind — control plane (Task 1.1 scaffold + Task 1.2 WS command bus)
+// Fastify + better-sqlite3 + ws, pm2-managed, 127.0.0.1:7020.
 // Auth model (settled): per-device mTLS client certs, CN → device mapping,
 // MIND_TOKEN bearer reserved for server-to-server webhooks only.
+// Protocol: see docs/PROTOCOL.md (FROZEN v1 — clients compile against it).
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
-import { readFileSync, mkdirSync, existsSync } from 'node:fs';
+import { WebSocket, WebSocketServer } from 'ws';
+import { randomUUID } from 'node:crypto';
+import { readFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,11 +17,20 @@ const ROOT = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7020);
 const HOST = process.env.HOST || '127.0.0.1';
 
+// Protocol constants — mirrored in docs/PROTOCOL.md, do not change casually.
+const PROTO_VERSION = 1;
+const HEARTBEAT_INTERVAL = 30;      // s, advertised in hello_ok
+const HELLO_TIMEOUT = 5_000;        // ms to send hello after upgrade
+const CMD_TIMEOUT = 30_000;         // ms to ack a cmd frame
+const OFFLINE_AFTER = 90_000;       // ms without hb → offline (sweeper)
+const SWEEPER_EVERY = 15_000;       // ms sweeper tick
+
 // --- state ---------------------------------------------------------------
 mkdirSync(join(ROOT, 'data'), { recursive: true });
 const db = new Database(join(ROOT, 'data', 'mastermind.db'));
 db.pragma('journal_mode = WAL');
 db.exec(readFileSync(join(ROOT, 'migrations', '001-init.sql'), 'utf8'));
+migrate002();
 
 // Bootstrap import: devices.json seeds the inventory exactly once.
 // JSON is retired as state after this — SQLite is the source of record.
@@ -42,6 +54,18 @@ if (!db.prepare('SELECT 1 FROM config WHERE key = ?').get('imported_from_json'))
   tx();
   console.log('[mastermind] imported devices.json into sqlite');
 }
+
+function migrate002() {
+  const cols = new Set(db.pragma('table_info(commands)').map(c => c.name));
+  const want = { cmd_id: 'TEXT', result: 'TEXT', sent_at: 'TEXT', done_at: 'TEXT' };
+  for (const [name, type] of Object.entries(want)) {
+    if (!cols.has(name)) db.exec(`ALTER TABLE commands ADD COLUMN ${name} ${type}`);
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_commands_cmd_id ON commands(cmd_id)');
+}
+
+// Crash recovery: in-memory liveness is lost on restart — nothing is online.
+db.prepare('UPDATE devices SET online = 0').run();
 
 // --- auth hook (pluggable) ------------------------------------------------
 // Placeholder for Caddy-terminated mTLS: in production the client cert is
@@ -70,8 +94,182 @@ const deviceAuth = async (request, reply) => {
   return reply.code(403).send({ error: cert.error });
 };
 
+// POST /cmd/* accepts webhook bearer ONLY (Task 1.2 spec): devices talk to
+// the hub over the WS protocol, they do not fire commands at each other via REST.
+const webhookOnly = async (request, reply) => {
+  if (verifyBearer(request)) { request.device = '_webhook'; return; }
+  return reply.code(403).send({ error: 'webhook bearer required' });
+};
+
+// --- command bus state ----------------------------------------------------
+const sockets  = new Map(); // deviceId -> ws (live socket, newest wins)
+const devState = new Map(); // deviceId -> { lastSeen, battery, charging, screen }
+const pending  = new Map(); // cmdId -> { device, timer, settle(ok, result) }
+
+const nowIso = () => new Date().toISOString();
+
+function closeWith(ws, code, reason) {
+  try { ws.close(code, reason); } catch { try { ws.terminate(); } catch {} }
+}
+function sendFrame(ws, frame) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+}
+function sendError(ws, code, message) {
+  sendFrame(ws, { type: 'error', code, message });
+}
+
+// Mark a command terminal in the commands table.
+const setCmd = db.prepare('UPDATE commands SET status = ?, result = ?, done_at = ? WHERE cmd_id = ?');
+function finalizeCmd(id, status, result) {
+  setCmd.run(status, result === null ? null : JSON.stringify(result), nowIso(), id);
+}
+
+// Dispatch one command to a live device socket. Resolves with terminal status.
+// Caller has already checked the device exists and has a live socket.
+function dispatch(device, action, payload) {
+  const id = randomUUID();
+  const ws = sockets.get(device);
+  db.prepare(`INSERT INTO commands (device, action, payload, status, cmd_id, sent_at)
+              VALUES (?, ?, ?, 'sent', ?, ?)`)
+    .run(device, action, JSON.stringify(payload), id, nowIso());
+  return new Promise(resolve => {
+    const settle = (ok, result) => {
+      clearTimeout(timer);
+      pending.delete(id);
+      const status = ok ? 'acked' : 'failed';
+      finalizeCmd(id, status, result);
+      resolve({ id, status, result });
+    };
+    const timer = setTimeout(() => {
+      if (!pending.has(id)) return;
+      pending.delete(id);
+      finalizeCmd(id, 'timeout', null);
+      resolve({ id, status: 'timeout', result: null });
+    }, CMD_TIMEOUT);
+    pending.set(id, { device, timer, settle });
+    app.log.info({ cmd: id, device, action }, 'dispatching command');
+    sendFrame(ws, { type: 'cmd', id, action, payload });
+  });
+}
+
+// Fail every pending command of a device (socket died / superseded / offline sweep).
+function failPendingFor(device) {
+  for (const [id, p] of pending) {
+    if (p.device !== device) continue;
+    clearTimeout(p.timer);
+    pending.delete(id);
+    finalizeCmd(id, 'failed', { error: 'device socket closed' });
+  }
+}
+
 // --- app ------------------------------------------------------------------
 const app = Fastify({ logger: true });
+
+// --- WS endpoint ----------------------------------------------------------
+const wss = new WebSocketServer({ noServer: true });
+
+function onConnection(ws, cnDevice) {
+  let deviceId = null;
+  const helloTimer = setTimeout(() => closeWith(ws, 4401, 'hello timeout'), HELLO_TIMEOUT);
+
+  ws.on('message', raw => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); }
+    catch { return sendError(ws, 'bad_json', 'frame is not valid JSON'); }
+    if (typeof msg !== 'object' || msg === null || typeof msg.type !== 'string') {
+      return sendError(ws, 'bad_frame', 'frame must be an object with a "type" field');
+    }
+
+    // Handshake gate: exactly one hello, nothing else before it.
+    if (deviceId === null) {
+      if (msg.type !== 'hello') return closeWith(ws, 4401, 'hello required before other frames');
+      if (typeof msg.v !== 'number') return closeWith(ws, 4400, 'missing protocol version');
+      if (msg.v > PROTO_VERSION) return closeWith(ws, 4402, 'unsupported protocol version');
+      if (!Number.isInteger(msg.v) || msg.v < 1) return closeWith(ws, 4400, 'invalid protocol version');
+      if (typeof msg.device !== 'string' || msg.device.length === 0)
+        return closeWith(ws, 4400, 'missing device id');
+      if (msg.device !== cnDevice) return closeWith(ws, 4401, 'device identity mismatch');
+      const row = db.prepare('SELECT id FROM devices WHERE id = ?').get(msg.device);
+      if (!row) return closeWith(ws, 4401, 'unknown device');
+
+      clearTimeout(helloTimer);
+      deviceId = msg.device;
+      const old = sockets.get(deviceId);
+      if (old && old !== ws) {
+        app.log.warn({ device: deviceId }, 'duplicate device connection — newest wins, closing oldest');
+        failPendingFor(deviceId); // pending cmds of the old socket fail; re-dispatch if needed
+        closeWith(old, 4409, 'superseded by newer connection');
+      }
+      sockets.set(deviceId, ws);
+      devState.set(deviceId, { lastSeen: Date.now(), battery: null, charging: null, screen: null });
+      db.prepare('UPDATE devices SET online = 1, last_seen = ? WHERE id = ?').run(nowIso(), deviceId);
+      app.log.info({ device: deviceId }, 'device registered');
+      return sendFrame(ws, { type: 'hello_ok', heartbeat_interval: HEARTBEAT_INTERVAL });
+    }
+
+    switch (msg.type) {
+      case 'hb': {
+        const b = msg.battery;
+        if (!Number.isInteger(b) || b < 0 || b > 100 ||
+            typeof msg.charging !== 'boolean' || typeof msg.screen !== 'boolean') {
+          return sendError(ws, 'bad_hb', 'hb requires battery:int 0-100, charging:bool, screen:bool');
+        }
+        const s = devState.get(deviceId);
+        s.lastSeen = Date.now();
+        s.battery = b; s.charging = msg.charging; s.screen = msg.screen;
+        db.prepare('UPDATE devices SET online = 1, last_seen = ? WHERE id = ?').run(nowIso(), deviceId);
+        return;
+      }
+      case 'ack': {
+        const p = pending.get(msg.id);
+        if (!p || p.device !== deviceId) return sendError(ws, 'unknown_ack', 'ack does not match a pending command');
+        p.settle(msg.ok === true, msg.result ?? null);
+        return;
+      }
+      case 'hb_ok': // reserved: server → client heartbeat ack, ignore from clients
+        return;
+      default:
+        return sendError(ws, 'bad_type', `unknown frame type: ${msg.type}`);
+    }
+  });
+
+  ws.on('close', () => {
+    clearTimeout(helloTimer);
+    if (deviceId !== null && sockets.get(deviceId) === ws) {
+      sockets.delete(deviceId);
+      failPendingFor(deviceId);
+      app.log.info({ device: deviceId }, 'device socket closed');
+      // NOTE: `online` flag is intentionally NOT cleared here — liveness is
+      // hb-based (docs/PROTOCOL.md). The 90 s sweeper owns the offline transition.
+    }
+  });
+  ws.on('error', err => app.log.warn({ err: err.message }, 'ws error'));
+}
+
+app.server.on('upgrade', (req, socket, head) => {
+  const fail = (code, text) => {
+    socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+  };
+  if (req.url !== '/ws') return fail(404, 'Not Found');
+  const cert = verifyCert(req); // same hook as REST — device identity via CN
+  if (cert.error) return fail(401, 'Unauthorized');
+  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, cert.device));
+});
+
+// Offline sweeper: no hb for OFFLINE_AFTER → offline. 15 s tick.
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of devState) {
+    if (now - s.lastSeen <= OFFLINE_AFTER) continue;
+    const ws = sockets.get(id);
+    if (ws) closeWith(ws, 1000, 'heartbeat timeout'); // close handler cleans the map
+    else devState.delete(id);
+    failPendingFor(id);
+    db.prepare('UPDATE devices SET online = 0 WHERE id = ?').run(id);
+    app.log.info({ device: id }, 'device marked offline (no heartbeat)');
+  }
+}, SWEEPER_EVERY).unref();
 
 app.get('/health', async () => ({ ok: true }));
 
@@ -83,6 +281,21 @@ app.get('/devices/:id', { preHandler: deviceAuth }, async (req, reply) => {
   const d = db.prepare('SELECT * FROM devices WHERE id = ?').get(req.params.id);
   if (!d) return reply.code(404).send({ error: 'unknown device' });
   return { ...d, capabilities: d.capabilities ? JSON.parse(d.capabilities) : null };
+});
+
+// Command dispatch: POST /cmd/:device/:action, body = command payload (JSON object).
+// 200 {id,status:'acked'|'failed',result} · 404 unknown device · 409 offline · 504 timeout.
+app.post('/cmd/:device/:action', { preHandler: webhookOnly }, async (req, reply) => {
+  const { device, action } = req.params;
+  if (!db.prepare('SELECT id FROM devices WHERE id = ?').get(device))
+    return reply.code(404).send({ error: 'unknown device' });
+  const ws = sockets.get(device);
+  if (!ws || ws.readyState !== WebSocket.OPEN)
+    return reply.code(409).send({ error: 'device offline' });
+  const payload = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  const { id, status, result } = await dispatch(device, action, payload);
+  if (status === 'timeout') return reply.code(504).send({ id, status, result });
+  return { id, status, result };
 });
 
 app.listen({ port: PORT, host: HOST });
