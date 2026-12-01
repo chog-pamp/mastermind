@@ -84,3 +84,9 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - rig added to inventory (kind=computer, migration 004)
 - Daemon left RUNNING as the first live Mastermind client (debug build, proc owned by hermes) — pm2 packaging later
 - The dogfood loop is now OPEN: Pixel phone client (1.4b) is the only missing piece to control the rig from the phone
+
+## 2026-12-01 — GitHub repo published (public, per leo's decision)
+
+- Repo created: https://github.com/chog-pamp/mastermind (public, via existing PAT)
+- Local repo pushed: main branch, full history (Phase 0 + tasks 1.1-1.4d)
+- Next: Task 1.4b Android client (Kotlin/Compose) with GitHub Releases from day one
