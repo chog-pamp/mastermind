@@ -111,3 +111,11 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - Release pipeline live: GitHub Actions build green on tag (CI fix: runner's preinstalled SDK, setup-android step removed)
 - Local rig build also works: JAVA_HOME=java-21 required (sdkman's Java 25 breaks Kotlin DSL — noted)
 - REMAINING FOR LEO: install the APK on the Pixel, set hub URL + device id 'pixel', connect over VPN — the dogfood loop (phone controls rig) closes
+
+## 2026-12-01 — TLS live: mind.kranium.me (Task 1.4 done early, leo's call)
+
+- Leo's Pixel still failed with cleartext ws:// → decision: ship TLS NOW instead of more cleartext debugging
+- DNS mind.kranium.me created (CF proxied), Caddy block added (host.docker.internal:7020), cert issued, /health 200 via HTTPS
+- WS upgrade verified end-to-end through CF+Caddy: 101 Switching Protocols on wss://mind.kranium.me/ws (HTTP/1.1 — HTTP/2 404 on WS upgrade is expected CF behavior, clients use HTTP/1.1)
+- Pi-hole pin added (split-DNS LAN/VPN), VPN-side resolution verified
+- Clients: phone app → wss://mind.kranium.me/ws (no cleartext flag needed anymore); Rust daemon config → wss://; node test client unchanged for local
