@@ -237,6 +237,16 @@ Run: caddy validate, restart caddy, then `curl -sI https://mind.kranium.me/healt
 
 **NOTE:** This task makes Phase 0 Task 0.1/0.2 partially manual-run-once (the first three phones can still be enrolled by hand OR through this flow — prefer through this flow so it is dogfooded immediately).
 
+### Task 1.6: Guest access tier (VPN-only peers + invite flow)
+**Objective:** leo's decisions (2026-12-01): guests get VPN access to SERVICES (Immich/Vaultwarden/Pi-hole-DNS) without device-control membership; guests live on a SEPARATE WireGuard interface (10.8.1.0/24) with zero visibility into personal devices.
+
+**Step 1:** Second WG interface wg-guest (10.8.1.0/24, separate port e.g. 51821-udp→51822) — guests reach the rig only; NO route to 10.8.0.0/24 or 192.168.0.0/24. Device peers stay on wg0 with client-to-client as-is.
+**Step 2:** devices/acl schema: guests get role=guest, no cert_cn, never pass the mTLS hook (403 on everything mastermind).
+**Step 3:** Onboarding screen gets mode selector: "Enroll device" (WG peer + cert + client app) vs "Invite guest" (guest WG peer + service accounts — Immich user API + Vaultwarden invite — + one QR/links payload).
+**Step 4:** Revocation = one action: delete guest peer + disable service accounts.
+**Step 5:** Verify: guest peer CAN reach photos.kranium.me / vault.kranium.me, CANNOT reach 10.8.0.x devices or mind.kranium.me; revoke kills both access paths.
+**Step 6:** Commit.
+
 ---
 
 ## Phase 2 — Remote Control Features (~1 weekend)
