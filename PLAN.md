@@ -223,6 +223,14 @@ Run: caddy validate, restart caddy, then `curl -sI https://mind.kranium.me/healt
 
 ## Phase 2 — Remote Control Features (~1 weekend)
 
+### Task 2.0: Computer-control surface (phones → computers) ⭐
+**Objective:** leo's clarification (2026-12-01): phones must control COMPUTERS too. The interface already exists — the Mastermind dashboard is a React SPA that installs as a PWA on any phone; computer actions ride the same hub API in reverse.
+
+**Step 1:** Dashboard PWA: add manifest + service worker so `mind.kranium.me` installs fullscreen on phones (icons, theme). The phone-side control interface = this PWA — no separate app.
+**Step 2:** Computer device entries in inventory (`kind: computer`): rig (commands are local — shutdown/reboot/services via systemd, PIN-gated), desktop workstation (SSH-over-VPN exec or a tiny agent later), skol-laptop (via its tunnel).
+**Step 3:** Routes: `POST /cmd/<computer>/shutdown|reboot|restart-service|rustdesk-open` — rig actions local, remote computers via SSH from the rig. RustDesk deep-link opens a screen-control session on the phone (Task 2.4).
+**Step 4:** Verify: from the Pixel PWA, restart a pm2 service on the rig and open a RustDesk session to the rig. Commit.
+
 ### Task 2.1: Screen control — scrcpy over VPN
 **Objective:** Mirror + control any phone's screen from the rig.
 
