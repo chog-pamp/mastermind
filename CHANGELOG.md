@@ -119,3 +119,10 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - WS upgrade verified end-to-end through CF+Caddy: 101 Switching Protocols on wss://mind.kranium.me/ws (HTTP/1.1 — HTTP/2 404 on WS upgrade is expected CF behavior, clients use HTTP/1.1)
 - Pi-hole pin added (split-DNS LAN/VPN), VPN-side resolution verified
 - Clients: phone app → wss://mind.kranium.me/ws (no cleartext flag needed anymore); Rust daemon config → wss://; node test client unchanged for local
+
+## 2026-12-11 — 🐕 DOGFOOD LOOP CLOSED: Pixel controls the rig
+
+- Pixel (real Android app, v0.1.2) ONLINE on the hub — heartbeat from the actual phone
+- First real-device command: POST /cmd/pixel/ping → ACKED by the phone (pong returned over the tunnel)
+- Both clients of the fleet alive (rig daemon restarted after today's reboot; pm2 packaging pending)
+- Phase 1 REMAINING: 1.5 onboarding flow, 1.6 guest tier, 1.4 Caddy done ✓, 1.4c Tauri desktop
