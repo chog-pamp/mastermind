@@ -126,3 +126,20 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - First real-device command: POST /cmd/pixel/ping → ACKED by the phone (pong returned over the tunnel)
 - Both clients of the fleet alive (rig daemon restarted after today's reboot; pm2 packaging pending)
 - Phase 1 REMAINING: 1.5 onboarding flow, 1.6 guest tier, 1.4 Caddy done ✓, 1.4c Tauri desktop
+
+## Task 1.4b2 — NATIVE ACTION LAYER (v0.2.0)
+
+- Leo's decision: NO Tasker dependency — the action layer now lives natively in the Mastermind app
+- New native actions in MastermindService (protocol v1 caps now [ping, tasker, notify, open_url, flashlight, volume, dnd, clipboard_write, shizuku]):
+  - `notify {title,text}` → NotificationManager post on the app's channel, notification id = hash of the command id; acks the notification id
+  - `open_url {url}` → ACTION_VIEW, works for https links AND app deep-links (rustdesk://…); ActivityNotFound → ok:false
+  - `flashlight {on}` → CameraManager.setTorchMode; no flash unit → ok:false
+  - `volume {stream: media|ring, level: 0-100}` → setStreamVolume, ack carries the APPLIED level
+  - `dnd {on}` → setInterruptionFilter; without the DND-access special grant → ok:false "dnd policy access required" (no crash)
+  - `clipboard_write {text}` → setPrimaryClip, ack ok:true with note "requires-focused-window on Android 10+"
+  - `shizuku {command}` — EXPERIMENTAL — Shevery/Shizuku shell via the Shizuku API (Shevery is a Shizuku fork, same moe.shizuku.privileged.api binder protocol); binder pinged first, newProcess reached reflectively (deprecated upstream); server absent / permission missing → ok:false, never crashes
+- tasker.* broadcast bridge UNTOUCHED
+- MainActivity shows the caps list LIVE from the service's caps state (no more hardcoded Actions line)
+- versionName 0.2.0 / versionCode 3; local build BUILD SUCCESSFUL + apksigner verify ok; tag v0.2.0 → Actions run 48844718483 success → release asset app-release.apk (6.9 MB) verified via API
+- Live from hub: POST /cmd/pixel/ping → acked {pong}; POST /cmd/pixel/notify → status:failed "unsupported action: notify" — EXPECTED until v0.2.0 is installed on the Pixel (phone still runs v0.1.2; install the release APK, then notify will ack)
+- REMAINING FOR LEO: install v0.2.0 APK on the Pixel, then confirm the "Native action layer works" notification visually
