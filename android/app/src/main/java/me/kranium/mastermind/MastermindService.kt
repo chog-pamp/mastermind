@@ -4,10 +4,19 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -39,6 +48,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import rikka.shizuku.Shizuku
 
 // Mastermind Android client (Task 1.4b) — foreground service speaking the
 // Mastermind WS protocol v1 (docs/PROTOCOL.md), same cycle as the Rust
@@ -49,7 +59,15 @@ import java.util.concurrent.TimeUnit
 //   cmd → ack within 30s (ok:false + error for anything we cannot run)
 //
 // Actions: ping → {pong}; tasker.* → Android broadcast with payload extras
-// (Tasker "Intent Received" bridge); unknown → ok:false. Toast on every ack.
+// (Tasker "Intent Received" bridge); native actions since v0.2.0:
+//   notify {title,text}           → NotificationManager post (id = cmd id hash)
+//   open_url {url}                → ACTION_VIEW (https links + app deep-links)
+//   flashlight {on}               → CameraManager.setTorchMode
+//   volume {stream,level}         → AudioManager.setStreamVolume
+//   dnd {on}                      → setInterruptionFilter (needs policy access)
+//   clipboard_write {text}        → ClipboardManager (focused-window limits A10+)
+//   shizuku {command}             → EXPERIMENTAL Shevery/Shizuku shell bridge
+// unknown → ok:false. Toast on every ack.
 // Reconnect with 1s → 60s exponential backoff, reset after a real session.
 // Every command + a /devices snapshot land in the SQLite cache (CacheDb).
 class MastermindService : Service() {
@@ -62,11 +80,22 @@ class MastermindService : Service() {
         const val BACKOFF_MAX = 60L
         const val MAX_RESULT_BYTES = 4 * 1024
         const val CLOSED = "\u0000__closed__"
+        // notify() ids must never collide with NOTIF_ID (1, the foreground notif).
+        const val NOTIFY_ID_BASE = 10
+        const val NOTIFY_ID_RANGE = 100_000
+
+        // Caps advertised in hello and shown live on the config screen (v0.2.0).
+        // tasker.* stays; everything else runs natively in the app.
+        val CAPS = listOf(
+            "ping", "tasker", "notify", "open_url", "flashlight",
+            "volume", "dnd", "clipboard_write", "shizuku"
+        )
 
         // Cheap status channel for the config screen (UI polls this).
         @Volatile
         var status: String = "stopped"
         @Volatile var lastError: String? = null
+        @Volatile var caps: List<String> = CAPS
     }
 
     private lateinit var cache: CacheDb
@@ -211,7 +240,7 @@ class MastermindService : Service() {
         .put("type", "hello")
         .put("v", 1)
         .put("device", deviceId)
-        .put("caps", JSONArray(listOf("ping", "tasker")))
+        .put("caps", JSONArray(MastermindService.caps))
         .toString()
 
     private fun sendHb(ws: WebSocket) {
@@ -237,7 +266,7 @@ class MastermindService : Service() {
 
     // Runs the action and always acks (ok:false with error on failure).
     private suspend fun handleCmd(ws: WebSocket, id: String, action: String, payload: JSONObject) {
-        val (ok, result) = execute(action, payload)
+        val (ok, result) = execute(action, payload, id)
         cache.storeCommand(action, ok, result.toString())
         val ack = JSONObject()
             .put("type", "ack")
@@ -251,13 +280,14 @@ class MastermindService : Service() {
         toast("mastermind: $action → ${if (ok) "ok" else "failed"}")
     }
 
-    private fun execute(action: String, payload: JSONObject): Pair<Boolean, JSONObject> {
+    private fun execute(action: String, payload: JSONObject, cmdId: String): Pair<Boolean, JSONObject> {
         return when {
             action == "ping" -> true to JSONObject().put("pong", System.currentTimeMillis())
 
             // Tasker bridge: any action starting with "tasker." is dispatched as an
             // Android broadcast (Tasker "Intent Received" event can match it);
             // payload keys become typed extras, plus the whole payload as JSON.
+            // UNTOUCHED in v0.2.0 — the native actions below complement it.
             action.startsWith("tasker.") -> {
                 try {
                     val intent = Intent(action)
@@ -282,8 +312,234 @@ class MastermindService : Service() {
                 }
             }
 
+            action == "notify" -> actionNotify(payload, cmdId)
+            action == "open_url" -> actionOpenUrl(payload)
+            action == "flashlight" -> actionFlashlight(payload)
+            action == "volume" -> actionVolume(payload)
+            action == "dnd" -> actionDnd(payload)
+            action == "clipboard_write" -> actionClipboard(payload)
+            action == "shizuku" -> actionShizuku(payload) // EXPERIMENTAL
+
             else -> false to JSONObject().put("error", "unsupported action: $action")
         }
+    }
+
+    // --- native actions (v0.2.0) -------------------------------------------------
+
+    // notify {title, text} → post on the app's existing channel; separate
+    // notification id derived from the command id so commands don't overwrite
+    // each other (nor the foreground-service notification, id 1).
+    private fun actionNotify(payload: JSONObject, cmdId: String): Pair<Boolean, JSONObject> {
+        val text = payload.optString("text")
+        if (text.isEmpty()) {
+            return false to JSONObject().put("error", "notify requires payload.text:string")
+        }
+        val title = payload.optString("title").ifEmpty { "Mastermind" }
+        val notifId = NOTIFY_ID_BASE + (cmdId.hashCode().let { if (it == Int.MIN_VALUE) 0 else kotlin.math.abs(it) } % NOTIFY_ID_RANGE)
+        return try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(
+                notifId,
+                NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_launcher)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setAutoCancel(true)
+                    .build()
+            )
+            true to JSONObject().put("notification_id", notifId)
+        } catch (e: SecurityException) {
+            false to JSONObject().put("error", "notification permission denied: ${e.message}")
+        } catch (e: Exception) {
+            false to JSONObject().put("error", "notify failed: ${e.message}")
+        }
+    }
+
+    // open_url {url} → ACTION_VIEW; handles https links AND app deep-links
+    // (e.g. rustdesk://…). ActivityNotFound → ok:false, never crash.
+    private fun actionOpenUrl(payload: JSONObject): Pair<Boolean, JSONObject> {
+        val url = payload.optString("url")
+        if (url.isEmpty()) {
+            return false to JSONObject().put("error", "open_url requires payload.url:string")
+        }
+        return try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true to JSONObject().put("opened", url)
+        } catch (e: ActivityNotFoundException) {
+            false to JSONObject().put("error", "no activity handles: $url")
+        } catch (e: Exception) {
+            false to JSONObject().put("error", "open_url failed: ${e.message}")
+        }
+    }
+
+    // flashlight {on} → torch mode on the first camera with a flash unit.
+    // No flash unit (or camera busy) → ok:false, never crash.
+    private fun actionFlashlight(payload: JSONObject): Pair<Boolean, JSONObject> {
+        val on = payload.optBoolean("on", false)
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val torchId = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return false to JSONObject().put("error", "no flash unit on this device")
+            cm.setTorchMode(torchId, on)
+            true to JSONObject().put("torch", on)
+        } catch (e: CameraAccessException) {
+            false to JSONObject().put("error", "flashlight failed: ${e.message}")
+        } catch (e: Exception) {
+            false to JSONObject().put("error", "flashlight failed: ${e.message}")
+        }
+    }
+
+    // volume {stream: media|ring, level: 0-100} → setStreamVolume; the ack
+    // reports the APPLIED level (mapped into the stream's 0..max range).
+    private fun actionVolume(payload: JSONObject): Pair<Boolean, JSONObject> {
+        val which = payload.optString("stream", "media")
+        val stream = when (which) {
+            "media" -> AudioManager.STREAM_MUSIC
+            "ring" -> AudioManager.STREAM_RING
+            else -> return false to JSONObject().put("error", "volume requires stream: media|ring")
+        }
+        val level = payload.optInt("level", -1)
+        if (level < 0 || level > 100) {
+            return false to JSONObject().put("error", "volume requires level: 0-100")
+        }
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val max = am.getStreamMaxVolume(stream)
+            val applied = kotlin.math.round(level / 100.0 * max).toInt().coerceIn(0, max)
+            am.setStreamVolume(stream, applied, 0)
+            true to JSONObject().put("stream", which).put("level", applied).put("max", max)
+        } catch (e: SecurityException) {
+            // e.g. ring volume changes are blocked while DND is active
+            false to JSONObject().put("error", "volume change blocked: ${e.message}")
+        } catch (e: Exception) {
+            false to JSONObject().put("error", "volume failed: ${e.message}")
+        }
+    }
+
+    // dnd {on} → setInterruptionFilter. Needs the user's explicit "Do Not
+    // Disturb access" grant (Settings → Special app access); without it we
+    // ack ok:false "dnd policy access required" instead of crashing.
+    private fun actionDnd(payload: JSONObject): Pair<Boolean, JSONObject> {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (!nm.isNotificationPolicyAccessGranted) {
+            return false to JSONObject().put("error", "dnd policy access required")
+        }
+        val on = payload.optBoolean("on", false)
+        return try {
+            nm.setInterruptionFilter(
+                if (on) NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                else NotificationManager.INTERRUPTION_FILTER_ALL
+            )
+            true to JSONObject().put("dnd", on)
+        } catch (e: Exception) {
+            false to JSONObject().put("error", "dnd failed: ${e.message}")
+        }
+    }
+
+    // clipboard_write {text} → setPrimaryClip. Android 10+ silently ignores
+    // clipboard writes from background apps, so the ack carries a result note.
+    private fun actionClipboard(payload: JSONObject): Pair<Boolean, JSONObject> {
+        val text = payload.optString("text")
+        if (text.isEmpty()) {
+            return false to JSONObject().put("error", "clipboard_write requires payload.text:string")
+        }
+        return try {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("mastermind", text))
+            val res = JSONObject().put("written_chars", text.length)
+            if (Build.VERSION.SDK_INT >= 29) {
+                res.put("note", "requires-focused-window on Android 10+")
+            }
+            true to res
+        } catch (e: Exception) {
+            false to JSONObject().put("error", "clipboard_write failed: ${e.message}")
+        }
+    }
+
+    // EXPERIMENTAL: shizuku {command} → run a shell command via the Shizuku
+    // server (Shevery is a Shizuku fork speaking the same
+    // moe.shizuku.privileged.api binder protocol). Absence of the server or
+    // of the permission acks ok:false — this path NEVER crashes the service.
+    // Shizuku#newProcess is deprecated upstream ( UserService is the long-term
+    // path) and private in some API versions, so it is reached reflectively;
+    // a missing method degrades to ok:false "shizuku not running".
+    private fun actionShizuku(payload: JSONObject): Pair<Boolean, JSONObject> {
+        val cmd = payload.optString("command")
+        if (cmd.isEmpty()) {
+            return false to JSONObject().put("error", "shizuku requires payload.command:string")
+        }
+        return try {
+            if (!Shizuku.pingBinder()) {
+                return false to JSONObject().put("error", "shizuku not running")
+            }
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                return false to JSONObject().put("error", "shizuku permission not granted")
+            }
+            val m = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                *arrayOf<Class<*>>(
+                    Array<String>::class.java, Array<String>::class.java, String::class.java
+                )
+            )
+            m.isAccessible = true
+            val proc = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+            runShizukuProcess(cmd, proc)
+        } catch (e: Throwable) {
+            false to JSONObject().put("error", "shizuku not running: ${e.message}")
+        }
+    }
+
+    // Read a Shizuku remote process' output with a hard deadline; every path
+    // destroys the process so a hung command can't leak a binder connection.
+    private fun runShizukuProcess(cmd: String, proc: Process): Pair<Boolean, JSONObject> {
+        val out = StringBuilder()
+        val err = StringBuilder()
+        val tOut = Thread {
+            runCatching {
+                val buf = CharArray(2048)
+                val r = proc.inputStream.reader()
+                while (out.length < MAX_RESULT_BYTES) {
+                    val n = r.read(buf)
+                    if (n < 0) break
+                    out.append(buf, 0, n)
+                }
+            }
+        }
+        val tErr = Thread {
+            runCatching {
+                val buf = CharArray(2048)
+                val r = proc.errorStream.reader()
+                while (err.length < MAX_RESULT_BYTES) {
+                    val n = r.read(buf)
+                    if (n < 0) break
+                    err.append(buf, 0, n)
+                }
+            }
+        }
+        tOut.isDaemon = true
+        tErr.isDaemon = true
+        tOut.start()
+        tErr.start()
+        val done = try {
+            proc.waitFor(15, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!done) {
+            runCatching { proc.destroyForcibly() }
+            return false to JSONObject().put("error", "shizuku command exceeded 15s: $cmd")
+        }
+        val res = JSONObject()
+            .put("stdout", out.toString().trimEnd().take(MAX_RESULT_BYTES))
+            .put("stderr", err.toString().trimEnd().take(MAX_RESULT_BYTES / 2))
+            .put("exit", proc.exitValue())
+        return (proc.exitValue() == 0) to res
     }
 
     // Offline cache: GET /devices with the identity header, snapshot into SQLite.

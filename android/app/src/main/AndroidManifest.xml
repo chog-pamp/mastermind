@@ -5,6 +5,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- dnd action: setInterruptionFilter needs this normal permission + the
+         user's "Do Not Disturb access" special grant (checked at runtime). -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 
     <application
         android:icon="@drawable/ic_launcher"
@@ -27,5 +30,16 @@
             android:name=".MastermindService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- EXPERIMENTAL shizuku action: receives the binder from Shizuku /
+             Shevery (Shevery is a Shizuku fork speaking the same
+             moe.shizuku.privileged.api protocol). -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 </manifest>

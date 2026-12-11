@@ -62,11 +62,13 @@ fun ConfigScreen() {
     var hubUrl by remember { mutableStateOf(ConfigStore.load(ctx).hubUrl) }
     var deviceId by remember { mutableStateOf(ConfigStore.load(ctx).deviceId) }
     var status by remember { mutableStateOf(MastermindService.status) }
+    var caps by remember { mutableStateOf(MastermindService.caps) }
 
-    // Follow the service status while the screen is open.
+    // Follow the service status + live caps while the screen is open.
     LaunchedEffect(Unit) {
         while (true) {
             status = MastermindService.status
+            caps = MastermindService.caps
             delay(1000)
         }
     }
@@ -123,7 +125,7 @@ fun ConfigScreen() {
         Spacer(Modifier.height(16.dp))
         Text("Status: $status", style = MaterialTheme.typography.bodyMedium)
         Text(
-            "Actions: ping, tasker.* (broadcast bridge)",
+            "Actions: ${caps.joinToString(", ")}",
             style = MaterialTheme.typography.bodySmall
         )
     }
