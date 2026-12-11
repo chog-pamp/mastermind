@@ -66,6 +66,7 @@ class MastermindService : Service() {
         // Cheap status channel for the config screen (UI polls this).
         @Volatile
         var status: String = "stopped"
+        @Volatile var lastError: String? = null
     }
 
     private lateinit var cache: CacheDb
@@ -116,7 +117,7 @@ class MastermindService : Service() {
             val lived = runSession(cfg) // true = hello_ok landed (session was real)
             if (lived) backoff = BACKOFF_MIN
             if (!sessionScope.isActive) break
-            status = "reconnecting in ${backoff}s"
+            status = "reconnecting in ${backoff}s" + (lastError?.let { " — $it" } ?: "")
             updateNotification(status)
             delay(backoff * 1000)
             backoff = (backoff * 2).coerceAtMost(BACKOFF_MAX)
@@ -148,12 +149,15 @@ class MastermindService : Service() {
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    lastError = t.message ?: ("http " + (response?.code ?: 0))
                     inbound.trySend(CLOSED)
                 }
             }
         )
         try {
-            val first = withTimeoutOrNull(HELLO_TIMEOUT_MS) { inbound.receive() } ?: return false
+            val first = withTimeoutOrNull(HELLO_TIMEOUT_MS) {
+                inbound.receive()
+            } ?: run { lastError = "no handshake within ${HELLO_TIMEOUT_MS / 1000}s"; return false }
             if (first == CLOSED) return false
             val hello = parseFrame(first) ?: return false
             if (hello.optString("type") != "hello_ok") return false
