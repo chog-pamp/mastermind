@@ -14,8 +14,8 @@ android {
         applicationId = "me.kranium.mastermind"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.4.0"
+        versionCode = 7
+        versionName = "0.5.0"
     }
 
     signingConfigs {
@@ -64,4 +64,7 @@ dependencies {
     // EXPERIMENTAL shizuku action: Shizuku API (Shevery-compatible).
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    // Task 1.5 — QR display/scan rendering (zxing core only; no camera lib —
+    // the join path is paste-first this release, camera scan is a TODO).
+    implementation("com.google.zxing:core:3.5.3")
 }

@@ -6,9 +6,10 @@
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
 import { WebSocket, WebSocketServer } from 'ws';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { readFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import zlib from 'node:zlib';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -82,6 +83,9 @@ migrate003();
 // the idempotent INSERT OR IGNORE executed here is what actually runs.
 db.exec(readFileSync(join(ROOT, 'migrations', '004-add-rig.sql'), 'utf8'));
 
+// Task 1.5: single-use enrollment records (see migrations/005).
+db.exec(readFileSync(join(ROOT, 'migrations', '005-enrollments.sql'), 'utf8'));
+
 // Crash recovery: in-memory liveness is lost on restart — nothing is online.
 db.prepare('UPDATE devices SET online = 0').run();
 
@@ -117,6 +121,10 @@ export function verifyCert(request) {
     if (!cn) return { error: 'proxy request without a client-cert subject', authPath: 'proxy_cert' };
     const device = db.prepare('SELECT id FROM devices WHERE cert_cn = ?').get(cn);
     if (!device) return { error: `unknown certificate CN: ${cn}`, authPath: 'proxy_cert' };
+    // Task 1.5: the FIRST cert-authenticated contact from an enrolled device
+    // marks its pending enrollment used. Cert path only — the legacy header
+    // is spoofable and must not gate enrollment state.
+    markEnrollmentUsed(device.id);
     return { device: device.id, authPath: 'proxy_cert', cn };
   }
   if (rawCn) {
@@ -453,6 +461,209 @@ app.get('/health/net', async () => {
     reachable: rows.filter(r => r.wg_reachable === 1).length,
     probeable: rows.filter(r => r.wg_ip).length,
   };
+});
+
+// --- Task 1.5: QR device onboarding ----------------------------------------
+// WireGuard-style: the hub generates ALL material (client cert signed by the
+// Mastermind CA + WG peer created in wg-easy) and encodes one bundle for the
+// QR. The bundle NEVER flows through an HTTP endpoint — it is returned IN the
+// POST /enroll response to the authorizing device and displayed as a QR
+// locally. Single-use (first cert auth flips used_at), 15-minute window,
+// revocable. Unused enrollments (expired or revoked) get their wg peer and
+// device row removed so the never-claimed cert stops authenticating.
+const ENROLL_TTL_MS = 15 * 60 * 1000;
+const WGE_API = process.env.WGE_API || 'http://127.0.0.1:51821';
+const QR_PREFIX = 'MM1.';   // bundle detection for the paste fallback
+const HUB_WS_URL = 'wss://mind.kranium.me/ws';
+
+function execFileP(cmd, args) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, (err, stdout, stderr) =>
+      err ? reject(Object.assign(err, { stderr })) : resolve(stdout));
+  });
+}
+
+// wg-easy v14 runs with NO password env here — its REST API is iptables-locked
+// to loopback + docker bridges (WG_POST_UP in ~/homelab/wg-easy/compose.yaml),
+// which is exactly the hub's vantage point. This IS the credential decision
+// recorded in the changelog: auto-create via the open loopback API, no manual
+// peer step for leo.
+async function wgCreatePeer(name) {
+  const post = await fetch(`${WGE_API}/api/wireguard/client`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  if (!post.ok) throw new Error(`wg-easy create failed: HTTP ${post.status}`);
+  const list = await (await fetch(`${WGE_API}/api/wireguard/client`)).json();
+  const client = list
+    .filter(c => c.name === name)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+  if (!client) throw new Error('wg-easy client not found after create');
+  const conf = await (await fetch(
+    `${WGE_API}/api/wireguard/client/${client.id}/configuration`)).text();
+  const field = k => {
+    const m = new RegExp(`^${k}\\s*=\\s*(.+)$`, 'm').exec(conf);
+    return m ? m[1].trim() : null;
+  };
+  return {
+    id: client.id,
+    pubkey: client.publicKey,
+    address: field('Address'),
+    priv: field('PrivateKey'),
+    psk: field('PresharedKey'),
+    dns: field('DNS'),
+    endpoint: field('Endpoint'),
+    allowed: field('AllowedIPs'),
+  };
+}
+
+async function wgDeletePeer(peerId) {
+  if (!peerId) return;
+  try {
+    const res = await fetch(`${WGE_API}/api/wireguard/client/${peerId}`, { method: 'DELETE' });
+    if (!res.ok) app.log.warn({ peerId, status: res.status }, 'wg-easy peer delete failed');
+  } catch (e) {
+    app.log.warn({ err: e.message, peerId }, 'wg-easy peer delete failed');
+  }
+}
+
+// ECDSA P-256 leaf, CN = device id, signed by the Mastermind CA (5y,
+// clientAuth EKU) — same shape as the pre-provisioned pki/*.crt leaves.
+async function issueDeviceCert(deviceId, tmpDir) {
+  const ext = join(tmpDir, 'ext.cnf');
+  writeFileSync(ext,
+    'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n');
+  const keyP = join(tmpDir, 'key.pem');
+  const csrP = join(tmpDir, 'csr.pem');
+  const crtP = join(tmpDir, 'crt.pem');
+  await execFileP('openssl', ['genpkey', '-algorithm', 'EC',
+    '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', keyP]);
+  await execFileP('openssl', ['req', '-new', '-key', keyP,
+    '-subj', `/CN=${deviceId}`, '-out', csrP]);
+  await execFileP('openssl', ['x509', '-req', '-in', csrP,
+    '-CA', join(ROOT, 'pki', 'ca.crt'), '-CAkey', join(ROOT, 'pki', 'ca.key'),
+    '-days', '1825', '-set_serial', '0x' + randomBytes(16).toString('hex'),
+    '-extfile', ext, '-out', crtP]);
+  return { cert: readFileSync(crtP, 'utf8'), key: readFileSync(keyP, 'utf8') };
+}
+
+// QR payload: prefix + base64url(deflate-raw(compact JSON)).
+function encodeBundle(bundle) {
+  return QR_PREFIX + zlib.deflateRawSync(Buffer.from(JSON.stringify(bundle))).toString('base64url');
+}
+
+// Teardown for an enrollment that was never claimed: kill the wg peer and the
+// device row (the never-claimed cert must stop authenticating), keep the
+// enrollment row as audit.
+function killEnrollment(row, reason) {
+  if (!row.used_at) {
+    wgDeletePeer(row.wg_peer_id);
+    db.prepare('DELETE FROM devices WHERE id = ?').run(row.device_id);
+  }
+  db.prepare('UPDATE enrollments SET revoked = 1 WHERE id = ?').run(row.id);
+  app.log.info({ enrollment: row.id, device: row.device_id, reason }, 'enrollment killed');
+}
+
+function markEnrollmentUsed(deviceId) {
+  const row = db.prepare(
+    'SELECT id FROM enrollments WHERE device_id = ? AND used_at IS NULL AND revoked = 0'
+  ).get(deviceId);
+  if (!row) return;
+  db.prepare('UPDATE enrollments SET used_at = ? WHERE id = ?').run(nowIso(), row.id);
+  app.log.info({ enrollment: row.id, device: deviceId }, 'enrollment used (first cert auth)');
+}
+
+// Expire sweep: unused + past the window → same teardown as a revoke.
+setInterval(() => {
+  for (const r of db.prepare(
+    'SELECT * FROM enrollments WHERE revoked = 0 AND used_at IS NULL AND expires < ?'
+  ).all(nowIso())) {
+    killEnrollment(r, 'expired unused');
+  }
+}, 60_000).unref();
+
+app.post('/enroll', { preHandler: deviceAuth }, async (req, reply) => {
+  const { deviceId } = req.body || {};
+  if (typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{2,32}$/.test(deviceId)) {
+    return reply.code(400).send({ error: 'deviceId must match [A-Za-z0-9_-]{2,32}' });
+  }
+  if (db.prepare('SELECT id FROM devices WHERE id = ?').get(deviceId)) {
+    return reply.code(409).send({ error: `device ${deviceId} already exists` });
+  }
+  // A fresh enroll supersedes any live enrollment for the same device id.
+  for (const old of db.prepare(
+    'SELECT * FROM enrollments WHERE device_id = ? AND revoked = 0 AND used_at IS NULL'
+  ).all(deviceId)) {
+    killEnrollment(old, 'superseded');
+  }
+
+  let wg = null;
+  const tmpDir = mkdtempSync(join(ROOT, 'data', 'enroll-'));
+  try {
+    wg = await wgCreatePeer(`mm-${deviceId}`);
+    const { cert, key } = await issueDeviceCert(deviceId, tmpDir);
+    const bundle = {
+      v: 1,
+      hub: HUB_WS_URL,
+      device: deviceId,
+      cert,
+      key,
+      ca: readFileSync(join(ROOT, 'pki', 'ca.crt'), 'utf8'),
+      wg: {
+        priv: wg.priv,
+        pub: wg.pubkey,
+        addr: wg.address,
+        dns: wg.dns,
+        endpoint: wg.endpoint,
+        allowed: wg.allowed,
+        psk: wg.psk,
+      },
+    };
+    const id = randomUUID();
+    const created = new Date();
+    const expires = new Date(created.getTime() + ENROLL_TTL_MS).toISOString();
+    db.prepare(`INSERT INTO enrollments
+      (id, device_id, wg_peer_id, wg_pubkey, wg_address, created, expires)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, deviceId, wg.id, wg.pubkey, wg.address, created.toISOString(), expires);
+    db.prepare(`INSERT INTO devices
+      (id, wg_ip, role, kind, vpn_enrolled, cert_cn, online)
+      VALUES (?, ?, 'phone', 'phone', 1, ?, 0)`)
+      .run(deviceId, (wg.address || '').split('/')[0] || null, deviceId);
+    const qr = encodeBundle(bundle);
+    app.log.info({ by: req.device, device: deviceId, enrollment: id, qr_chars: qr.length },
+      'enrollment issued');
+    return reply.code(201).send({ id, device: deviceId, expires, qr, qr_chars: qr.length });
+  } catch (e) {
+    if (wg) await wgDeletePeer(wg.id); // no half-issued enrollments
+    app.log.error({ err: e.message, stderr: e.stderr }, 'enroll failed');
+    return reply.code(502).send({ error: `enroll failed: ${e.message}` });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+app.get('/enroll/:id/status', { preHandler: deviceAuth }, async (req, reply) => {
+  const row = db.prepare('SELECT * FROM enrollments WHERE id = ?').get(req.params.id);
+  if (!row) return reply.code(404).send({ error: 'unknown enrollment' });
+  return {
+    id: row.id,
+    device: row.device_id,
+    used: row.used_at != null,
+    used_at: row.used_at ?? null,
+    revoked: row.revoked === 1,
+    expired: Date.parse(row.expires) < Date.now(),
+    expires: row.expires,
+  };
+});
+
+app.post('/enroll/:id/revoke', { preHandler: deviceAuth }, async (req, reply) => {
+  const row = db.prepare('SELECT * FROM enrollments WHERE id = ?').get(req.params.id);
+  if (!row) return reply.code(404).send({ error: 'unknown enrollment' });
+  if (row.revoked) return { ok: true, already_revoked: true };
+  killEnrollment(row, `revoked by ${req.device}`);
+  return { ok: true };
 });
 
 app.get('/devices', { preHandler: deviceAuth }, async () =>

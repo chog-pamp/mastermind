@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,12 +17,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,6 +32,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -66,6 +70,20 @@ fun ConfigScreen() {
     var update by remember { mutableStateOf<UpdateChecker.UpdateInfo?>(null) }
     var presets by remember { mutableStateOf(MastermindService.presets) }
     var upResult by remember { mutableStateOf(MastermindService.lastUpResult) }
+
+    // Task 1.5 — QR onboarding state. Enroll (this device authorizes a NEW
+    // device and shows the QR); Join (this device is NEW and pastes the
+    // bundle). Both network/mTLS calls run on worker threads — results land
+    // in Compose state, which is safe to write from any thread.
+    var showEnroll by remember { mutableStateOf(false) }
+    var enrollId by remember { mutableStateOf("") }
+    var enrollQr by remember { mutableStateOf<String?>(null) }
+    var enrollMsg by remember { mutableStateOf<String?>(null) }
+    var enrollBusy by remember { mutableStateOf(false) }
+    var showJoin by remember { mutableStateOf(false) }
+    var joinText by remember { mutableStateOf("") }
+    var joinMsg by remember { mutableStateOf<String?>(null) }
+    var joinBusy by remember { mutableStateOf(false) }
 
     // Follow the service status + live caps while the screen is open.
     LaunchedEffect(Unit) {
@@ -135,6 +153,139 @@ fun ConfigScreen() {
             ) {
                 Text("Disconnect")
             }
+        }
+
+        // Task 1.5 — QR onboarding: authorize a new device (shows the QR) or
+        // join from a new device (paste the bundle; camera scan is a TODO).
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(
+                enabled = ready,
+                onClick = { showEnroll = true; enrollQr = null; enrollMsg = null }
+            ) {
+                Text("Enroll new device")
+            }
+            OutlinedButton(
+                onClick = { showJoin = true; joinMsg = null }
+            ) {
+                Text("Join via QR")
+            }
+        }
+        enrollMsg?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth())
+        }
+        joinMsg?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth())
+        }
+
+        if (showEnroll) {
+            AlertDialog(
+                onDismissRequest = { showEnroll = false; enrollBusy = false },
+                title = { Text("Enroll new device") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = enrollId,
+                            onValueChange = { enrollId = it },
+                            label = { Text("New device ID (e.g. huawei)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (enrollBusy) Text("issuing…", style = MaterialTheme.typography.bodySmall)
+                        enrollQr?.let { qr ->
+                            Image(
+                                bitmap = Enroll.qrBitmap(qr, 640).asImageBitmap(),
+                                contentDescription = "Enrollment QR",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "Single-use, valid 15 min. Scan from the new device's 'Join via QR'.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        enrollMsg?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !enrollBusy && enrollId.isNotBlank(),
+                        onClick = {
+                            enrollBusy = true
+                            enrollMsg = null
+                            enrollQr = null
+                            val id = enrollId.trim()
+                            Thread {
+                                try {
+                                    enrollQr = Enroll.create(ctx, id)
+                                    enrollMsg = null
+                                } catch (e: Exception) {
+                                    enrollMsg = "enroll failed: ${e.message}"
+                                }
+                                enrollBusy = false
+                            }.start()
+                        }
+                    ) { Text("Create QR") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showEnroll = false }) { Text("Close") }
+                }
+            )
+        }
+
+        if (showJoin) {
+            AlertDialog(
+                onDismissRequest = { if (!joinBusy) showJoin = false },
+                title = { Text("Join via QR") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Paste the enrollment bundle shown on the authorizing device.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        OutlinedTextField(
+                            value = joinText,
+                            onValueChange = { joinText = it },
+                            label = { Text("MM1.… bundle") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (joinBusy) Text("joining…", style = MaterialTheme.typography.bodySmall)
+                        joinMsg?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !joinBusy && joinText.isNotBlank(),
+                        onClick = {
+                            joinBusy = true
+                            joinMsg = null
+                            val raw = joinText
+                            Thread {
+                                try {
+                                    val b = Enroll.decode(raw)
+                                    Enroll.acceptBundle(ctx, b)
+                                    val wgInfo = Enroll.installWg(ctx, b.device, Enroll.wgQuickConfig(b))
+                                    joinMsg = "joined as ${b.device} — $wgInfo"
+                                    // Refresh the config screen + connect with the
+                                    // STORED identity (CertAuth picks filesDir/enroll).
+                                    hubUrl = b.hub
+                                    deviceId = b.device
+                                    ctx.startForegroundService(Intent(ctx, MastermindService::class.java))
+                                    showJoin = false
+                                } catch (e: Exception) {
+                                    joinMsg = "join failed: ${e.message}"
+                                }
+                                joinBusy = false
+                            }.start()
+                        }
+                    ) { Text("Join") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showJoin = false }) { Text("Cancel") }
+                }
+            )
         }
 
         update?.let { info ->
