@@ -212,3 +212,7 @@ WireGuard-style onboarding, decided defaults flagged below: **the hub generates 
 ## leo's decision (2026-12-12): legacy WG peers stay
 
 wg0 currently has Pixel (10.8.0.2), Pixel X (10.8.0.3), Desktop (10.8.0.4). leo confirmed .3 and .4 are in active use — KEEP as legacy, not unauthorized. They are wg-only peers without Mastermind identity (fine: the hub's auth gate is per-service, and mTLS covers hub access).
+
+## leo's decision (2026-12-12): Task 1.6 (guest VPN) SCRAPPED
+
+Mastermind is personal-only — leo's devices and leo's access, period. The wg-guest 10.8.1.0/24 network + guest invite flow are dropped from the plan entirely. No guest tier will be built. If friend-access to Immich/Vaultwarden/Pi-hole ever comes up again, it's a SEPARATE project, not Mastermind scope.
