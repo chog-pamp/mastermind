@@ -5,6 +5,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- In-app self-updater (Task 1.4b3): normal permission; the actual
+         grant is the one-time "Install unknown apps" toggle in settings. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- dnd action: setInterruptionFilter needs this normal permission + the
          user's "Do Not Disturb access" special grant (checked at runtime). -->
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
@@ -30,6 +33,17 @@
             android:name=".MastermindService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Self-updater: shares the downloaded APK with the system installer. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- EXPERIMENTAL shizuku action: receives the binder from Shizuku /
              Shevery (Shevery is a Shizuku fork speaking the same

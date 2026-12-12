@@ -17,6 +17,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.app.PendingIntent
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -75,6 +76,7 @@ class MastermindService : Service() {
     companion object {
         const val CHANNEL_ID = "mastermind"
         const val NOTIF_ID = 1
+        const val UPDATE_CHECK_INTERVAL_MS = 6L * 60 * 60 * 1000
         const val HELLO_TIMEOUT_MS = 5_000L
         const val BACKOFF_MIN = 1L
         const val BACKOFF_MAX = 60L
@@ -104,6 +106,7 @@ class MastermindService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var http: OkHttpClient
     private var loopStarted = false
+    private var updateLoopStarted = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -119,6 +122,7 @@ class MastermindService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startUpdateLoop()
         startAsForeground("starting…")
         if (!loopStarted) {
             loopStarted = true
@@ -540,6 +544,49 @@ class MastermindService : Service() {
             .put("stderr", err.toString().trimEnd().take(MAX_RESULT_BYTES / 2))
             .put("exit", proc.exitValue())
         return (proc.exitValue() == 0) to res
+    }
+
+    // Task 1.4b3 — periodic self-update check (every 6h). A newer release on
+    // GitHub → notification "tap to update", which starts the DownloadManager
+    // through the UpdateChecker receiver. Checking NEVER disturbs the
+    // control-plane loop: all failures are swallowed.
+    private fun startUpdateLoop() {
+        if (updateLoopStarted) return
+        updateLoopStarted = true
+        UpdateChecker.registerReceiver(this)
+        sessionScope.launch {
+            while (isActive) {
+                checkForUpdate()
+                delay(UPDATE_CHECK_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun checkForUpdate() {
+        try {
+            val info = UpdateChecker.checkLatest() ?: return
+            if (UpdateChecker.isNewer(info.version, UpdateChecker.installedVersion(this))) {
+                UpdateChecker.latest = info
+                val tap = PendingIntent.getBroadcast(
+                    this, 0,
+                    Intent(UpdateChecker.ACTION_START_DOWNLOAD).setPackage(packageName),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(
+                    UpdateChecker.UPDATE_NOTIF_ID, // = 2, NOTIF_ID (foreground) is 1
+                    NotificationCompat.Builder(this, CHANNEL_ID)
+                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                        .setContentTitle("Update available: Mastermind v${info.version}")
+                        .setContentText("Tap to download & install")
+                        .setContentIntent(tap)
+                        .setAutoCancel(true)
+                        .build()
+                )
+            }
+        } catch (e: Exception) {
+            // Update checking is best-effort only.
+        }
     }
 
     // Offline cache: GET /devices with the identity header, snapshot into SQLite.

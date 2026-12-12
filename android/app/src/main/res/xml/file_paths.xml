@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider scope: the downloaded update APK lives in the app's
+     external files dir (setDestinationInExternalFilesDir). -->
+<paths>
+    <external-files-path name="updates" path="." />
+</paths>

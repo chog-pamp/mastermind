@@ -63,6 +63,7 @@ fun ConfigScreen() {
     var deviceId by remember { mutableStateOf(ConfigStore.load(ctx).deviceId) }
     var status by remember { mutableStateOf(MastermindService.status) }
     var caps by remember { mutableStateOf(MastermindService.caps) }
+    var update by remember { mutableStateOf<UpdateChecker.UpdateInfo?>(null) }
 
     // Follow the service status + live caps while the screen is open.
     LaunchedEffect(Unit) {
@@ -70,6 +71,16 @@ fun ConfigScreen() {
             status = MastermindService.status
             caps = MastermindService.caps
             delay(1000)
+        }
+    }
+
+    // Task 1.4b3 — release check on open; also registers the receiver that
+    // turns "download finished" into the system install prompt.
+    LaunchedEffect(Unit) {
+        UpdateChecker.registerReceiver(ctx)
+        val info = UpdateChecker.checkLatest()
+        if (info != null && UpdateChecker.isNewer(info.version, UpdateChecker.installedVersion(ctx))) {
+            update = info
         }
     }
 
@@ -119,6 +130,24 @@ fun ConfigScreen() {
                 }
             ) {
                 Text("Disconnect")
+            }
+        }
+
+        update?.let { info ->
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Update available: v${info.version}",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            OutlinedButton(
+                onClick = {
+                    UpdateChecker.latest = info
+                    UpdateChecker.startDownload(ctx, info.apkUrl)
+                    Toast.makeText(ctx, "downloading update…", Toast.LENGTH_SHORT).show()
+                }
+            ) {
+                Text("Download & install")
             }
         }
 

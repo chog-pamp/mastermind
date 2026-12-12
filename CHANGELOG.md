@@ -143,3 +143,16 @@ Leo: if you're reading this after sleeping — everything that happened is below
 - versionName 0.2.0 / versionCode 3; local build BUILD SUCCESSFUL + apksigner verify ok; tag v0.2.0 → Actions run 48844718483 success → release asset app-release.apk (6.9 MB) verified via API
 - Live from hub: POST /cmd/pixel/ping → acked {pong}; POST /cmd/pixel/notify → status:failed "unsupported action: notify" — EXPECTED until v0.2.0 is installed on the Pixel (phone still runs v0.1.2; install the release APK, then notify will ack)
 - REMAINING FOR LEO: install v0.2.0 APK on the Pixel, then confirm the "Native action layer works" notification visually
+
+## Task 1.4b3 — in-app self-updater (v0.2.1)
+
+leo's request: "add some release check in app so app updates itself, then i will install the final apk from github".
+
+- **v0.2.1 = v0.2.0 action layer + self-updater.** THE APK TO INSTALL MANUALLY. Every release after this auto-updates.
+- `UpdateChecker.kt`: checks `api.github.com/repos/chog-pamp/mastermind/releases/latest` (public, unauthenticated) on app open + every 6h inside the foreground service; compares tag vs installed versionName (dotted-numeric); finds the `app-release.apk` asset.
+- Newer release → notification "Update available — tap to update" (id 2) + a "Update available: vX" banner row with a Download & install button on the config screen.
+- Download via system DownloadManager into the app's external files dir; on ACTION_DOWNLOAD_COMPLETE the APK is handed to the system installer through a FileProvider URI (`ACTION_VIEW` + `FLAG_GRANT_READ_URI_PERMISSION`).
+- Manifest: `REQUEST_INSTALL_PACKAGES` + FileProvider (`res/xml/file_paths.xml`, external-files-path).
+- **ONE-TIME SETUP after installing v0.2.1:** Settings → Apps → Mastermind → Install unknown apps → Allow (the app opens this screen automatically on the first self-update attempt if the grant is missing).
+- Verification limit (honest): build + signature verified locally (apksigner OK, versionCode 4), CI green on tag; the self-update path itself can only be exercised on the phone — runtime test = install v0.2.1, then hermes tags v0.2.2 and the phone should offer/apply it via the in-app flow.
+- Note: this task was built directly by hermes (not subagent) — delegation was failing with provider HTTP 400 at the time.
