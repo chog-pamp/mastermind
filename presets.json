@@ -1,0 +1,20 @@
+{
+  "acl": { "pixel": ["rig"] },
+  "presets": [
+    {
+      "name": "status",
+      "label": "Status (uptime, mem, disk)",
+      "command": "uptime && free -h | head -2 && df -h / | tail -1"
+    },
+    {
+      "name": "pm2",
+      "label": "pm2 process list",
+      "command": "bash -lc 'pm2 ls --no-color'"
+    },
+    {
+      "name": "docker",
+      "label": "docker containers",
+      "command": "bash -lc 'docker ps --format \"table {{.Names}}\\t{{.Status}}\"'"
+    }
+  ]
+}

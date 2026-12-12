@@ -136,6 +136,17 @@ function sendError(ws, code, message) {
   sendFrame(ws, { type: 'error', code, message });
 }
 
+// Task 2.1 — phone→computer preset commands. The phone NEVER sends shell:
+// it names a preset from presets.json (committed allowlist) and the hub
+// resolves name → command and dispatches to the target device as a normal
+// shell cmd. acl in presets.json says which source device may target which
+// device; default-deny for anything not listed. Re-read on every cmd_up so
+// edits to presets.json apply without a hub restart.
+function loadPresets() {
+  try { return JSON.parse(readFileSync(join(ROOT, 'presets.json'), 'utf8')); }
+  catch { return { acl: {}, presets: [] }; }
+}
+
 // Mark a command terminal in the commands table.
 const setCmd = db.prepare('UPDATE commands SET status = ?, result = ?, done_at = ? WHERE cmd_id = ?');
 function finalizeCmd(id, status, result) {
@@ -222,7 +233,15 @@ function onConnection(ws, cnDevice) {
       devState.set(deviceId, { lastSeen: Date.now(), battery: null, charging: null, screen: null });
       db.prepare('UPDATE devices SET online = 1, last_seen = ? WHERE id = ?').run(nowIso(), deviceId);
       app.log.info({ device: deviceId }, 'device registered');
-      return sendFrame(ws, { type: 'hello_ok', heartbeat_interval: HEARTBEAT_INTERVAL });
+      // ORDER MATTERS: hello_ok MUST be the first frame (both clients gate on
+      // it). v1.1's preset catalog (names + labels only) goes second — old
+      // clients that read strictly one frame are unaffected by later frames.
+      sendFrame(ws, { type: 'hello_ok', heartbeat_interval: HEARTBEAT_INTERVAL });
+      const { presets = [] } = loadPresets();
+      return sendFrame(ws, {
+        type: 'presets',
+        presets: presets.map(p => ({ name: p.name, label: p.label })),
+      });
     }
 
     switch (msg.type) {
@@ -242,6 +261,40 @@ function onConnection(ws, cnDevice) {
         const p = pending.get(msg.id);
         if (!p || p.device !== deviceId) return sendError(ws, 'unknown_ack', 'ack does not match a pending command');
         p.settle(msg.ok === true, msg.result ?? null);
+        return;
+      }
+      case 'cmd_up': {
+        // v1.1 (additive, device → hub): run a PRESET shell command on another
+        // device. { type:'cmd_up', id?, target, preset } → ack_up { id, ok, result }.
+        const upId = (typeof msg.id === 'string' && msg.id.length > 0) ? msg.id : randomUUID();
+        const target = typeof msg.target === 'string' ? msg.target : '';
+        const presetName = typeof msg.preset === 'string' ? msg.preset : '';
+        const { acl = {}, presets = [] } = loadPresets();
+        const preset = presets.find(p => p.name === presetName);
+        const allowed = Array.isArray(acl[deviceId]) && acl[deviceId].includes(target);
+        if (!target || !preset || !allowed) {
+          const err = !target
+            ? 'missing target'
+            : !preset
+              ? `unknown preset: ${presetName || '(none)'}`
+              : `target ${target} not allowed for ${deviceId}`;
+          app.log.warn({ from: deviceId, target, preset: presetName }, `cmd_up denied: ${err}`);
+          return sendFrame(ws, { type: 'ack_up', id: upId, ok: false, result: { error: err } });
+        }
+        const tws = sockets.get(target);
+        if (!tws || tws.readyState !== WebSocket.OPEN) {
+          return sendFrame(ws, {
+            type: 'ack_up', id: upId, ok: false,
+            result: { error: `target ${target} offline` },
+          });
+        }
+        app.log.info({ from: deviceId, to: target, preset: presetName }, 'cmd_up dispatch');
+        dispatch(target, 'shell', { command: preset.command })
+          .then(({ status, result }) =>
+            sendFrame(ws, { type: 'ack_up', id: upId, ok: status === 'acked', result }))
+          .catch(e => sendFrame(ws, {
+            type: 'ack_up', id: upId, ok: false, result: { error: e.message },
+          }));
         return;
       }
       case 'hb_ok': // reserved: server → client heartbeat ack, ignore from clients

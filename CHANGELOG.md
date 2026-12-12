@@ -156,3 +156,14 @@ leo's request: "add some release check in app so app updates itself, then i will
 - **ONE-TIME SETUP after installing v0.2.1:** Settings → Apps → Mastermind → Install unknown apps → Allow (the app opens this screen automatically on the first self-update attempt if the grant is missing).
 - Verification limit (honest): build + signature verified locally (apksigner OK, versionCode 4), CI green on tag; the self-update path itself can only be exercised on the phone — runtime test = install v0.2.1, then hermes tags v0.2.2 and the phone should offer/apply it via the in-app flow.
 - Note: this task was built directly by hermes (not subagent) — delegation was failing with provider HTTP 400 at the time.
+
+## Task 2.1 — phone → computer preset commands (v0.3.0)
+
+leo's request: "make pixel able to run pre set shell commands on the homelab".
+
+- **New direction**: Pixel → hub → rig. Protocol v1.1 ADDITIVE (hello/hb/cmd/ack untouched): `presets` push after hello_ok, `cmd_up {target,preset}` device→hub, `ack_up {id,ok,result}` back to requester. Documented in docs/PROTOCOL.md.
+- **presets.json** (committed allowlist): phone names a preset; hub resolves name→shell and dispatches as a normal `shell` cmd to the rig. Raw shell NEVER leaves the hub. ACL in the same file, default-deny (`pixel: [rig]` today). Defaults shipped: status (uptime/mem/disk), pm2 ls --no-color, docker ps. Re-read per request → edits apply without restart.
+- Android: "Rig commands" section on the config screen (buttons from the pushed catalog), result lands as toast + on-screen text. Hub-side only change for the Rust rig client — it needed ZERO changes (it already speaks shell+ack).
+- **Bug I introduced and fixed before release**: hub initially pushed `presets` BEFORE `hello_ok`; both clients gate the handshake on hello_ok-first → rig daemon flapped on reconnect. Fixed: hello_ok first, presets second.
+- **Verified live end-to-end** (scripted WS client as pixel, rig daemon as target): status preset returned real rig output (21-day uptime, mem, disk), pm2 preset returned the real process list, unknown preset correctly denied (`ok=false`). ACL cross-device denial uses the same code path (unit-verified by reading, not live-tested — the only enrolled targets today are rig/pixel).
+- Unverified on-device: the actual button UI + toast on the Pixel (v0.3.0 will self-update via the v0.2.1 updater, or direct install if he hasn't taken v0.2.1 yet).

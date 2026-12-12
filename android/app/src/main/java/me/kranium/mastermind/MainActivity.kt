@@ -64,12 +64,16 @@ fun ConfigScreen() {
     var status by remember { mutableStateOf(MastermindService.status) }
     var caps by remember { mutableStateOf(MastermindService.caps) }
     var update by remember { mutableStateOf<UpdateChecker.UpdateInfo?>(null) }
+    var presets by remember { mutableStateOf(MastermindService.presets) }
+    var upResult by remember { mutableStateOf(MastermindService.lastUpResult) }
 
     // Follow the service status + live caps while the screen is open.
     LaunchedEffect(Unit) {
         while (true) {
             status = MastermindService.status
             caps = MastermindService.caps
+            presets = MastermindService.presets
+            upResult = MastermindService.lastUpResult
             delay(1000)
         }
     }
@@ -148,6 +152,31 @@ fun ConfigScreen() {
                 }
             ) {
                 Text("Download & install")
+            }
+        }
+
+        // Task 2.1 — preset shell commands on other devices (hub pushes the
+        // catalog after hello; tapping sends cmd_up, result arrives as ack_up).
+        if (presets.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            Text("Rig commands", style = MaterialTheme.typography.titleMedium)
+            for ((name, label) in presets) {
+                OutlinedButton(
+                    onClick = {
+                        if (MastermindService.instance?.sendCmdUp("rig", name) != true) {
+                            Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) {
+                    Text(label)
+                }
+            }
+            upResult?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 

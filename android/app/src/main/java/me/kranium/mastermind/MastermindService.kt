@@ -98,6 +98,12 @@ class MastermindService : Service() {
         var status: String = "stopped"
         @Volatile var lastError: String? = null
         @Volatile var caps: List<String> = CAPS
+
+        // v1.1 preset commands (pushed by the hub after hello; name + label
+        // only — the phone never sees raw shell) + the latest cmd_up result.
+        @Volatile var presets: List<Pair<String, String>> = emptyList()
+        @Volatile var lastUpResult: String? = null
+        @Volatile var instance: MastermindService? = null
     }
 
     private lateinit var cache: CacheDb
@@ -107,11 +113,13 @@ class MastermindService : Service() {
     private lateinit var http: OkHttpClient
     private var loopStarted = false
     private var updateLoopStarted = false
+    @Volatile private var activeWs: WebSocket? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         cache = CacheDb(this)
         http = OkHttpClient.Builder()
             // Transport-level keepalive (WS pings handled by the hub's ws lib);
@@ -133,6 +141,8 @@ class MastermindService : Service() {
     }
 
     override fun onDestroy() {
+        instance = null
+        activeWs = null
         loopStarted = false
         status = "stopped"
         sessionScope.cancel()
@@ -197,6 +207,7 @@ class MastermindService : Service() {
             val hbSecs = hello.optLong("heartbeat_interval", 30).coerceAtLeast(1)
 
             status = "online as ${cfg.deviceId}"
+            activeWs = ws
             updateNotification(status)
 
             // Offline cache: snapshot the hub device list once per connection.
@@ -224,12 +235,32 @@ class MastermindService : Service() {
                             ackScope.launch { handleCmd(ws, id, action, payload) }
                         }
                     }
+                    "presets" -> {
+                        // v1.1: catalog push after hello — { name, label } pairs.
+                        val arr = frame.optJSONArray("presets") ?: JSONArray()
+                        val list = ArrayList<Pair<String, String>>(arr.length())
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            val n = o.optString("name")
+                            if (n.isNotEmpty()) list.add(n to o.optString("label"))
+                        }
+                        presets = list
+                    }
+                    "ack_up" -> {
+                        // v1.1: terminal result of a preset command we asked for.
+                        val res = frame.optJSONObject("result")?.toString() ?: "no result"
+                        val ok = frame.optBoolean("ok", false)
+                        val text = (if (ok) "✅ " else "⚠️ ") + res.take(1500)
+                        lastUpResult = text
+                        toast(text)
+                    }
                     // hello_ok (late duplicate), hb_ok (reserved), error → ignore
                 }
             }
             return true
         } finally {
             hbJob?.cancel()
+            if (activeWs === ws) activeWs = null
             try {
                 ws.close(1000, "client reconnect")
             } catch (_: Exception) {
@@ -237,6 +268,29 @@ class MastermindService : Service() {
             ws.cancel()
         }
     }
+
+    // v1.1: fire a preset command at another device over the live socket.
+    // Returns false (no toast spam) when there is no session — the UI can
+    // show the "not connected" state itself via status.
+    fun sendCmdUp(target: String, preset: String): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            ws.send(
+                JSONObject()
+                    .put("type", "cmd_up")
+                    .put("id", randomId())
+                    .put("target", target)
+                    .put("preset", preset)
+                    .toString()
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun randomId(): String =
+        java.util.UUID.randomUUID().toString()
 
     // --- protocol frames -------------------------------------------------------
 
