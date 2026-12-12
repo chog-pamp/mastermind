@@ -167,3 +167,8 @@ leo's request: "make pixel able to run pre set shell commands on the homelab".
 - **Bug I introduced and fixed before release**: hub initially pushed `presets` BEFORE `hello_ok`; both clients gate the handshake on hello_ok-first → rig daemon flapped on reconnect. Fixed: hello_ok first, presets second.
 - **Verified live end-to-end** (scripted WS client as pixel, rig daemon as target): status preset returned real rig output (21-day uptime, mem, disk), pm2 preset returned the real process list, unknown preset correctly denied (`ok=false`). ACL cross-device denial uses the same code path (unit-verified by reading, not live-tested — the only enrolled targets today are rig/pixel).
 - Unverified on-device: the actual button UI + toast on the Pixel (v0.3.0 will self-update via the v0.2.1 updater, or direct install if he hasn't taken v0.2.1 yet).
+
+## Verification complete (leo, on-device)
+
+- **First self-OTA confirmed**: v0.2.1's updater delivered v0.3.0 by itself — no sideload. Self-update path = VERIFIED end-to-end.
+- **Task 2.1 on-device confirmed**: "Rig commands" section renders, buttons run preset shell commands on the rig with real output. Tasks 2.1 + 1.4b3 fully closed.
