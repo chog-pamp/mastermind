@@ -95,12 +95,22 @@ impl Config {
 
     /// http(s) base derived from hub_url (scheme swap) for REST cache refresh.
     pub fn http_base(&self) -> String {
-        // strip a trailing /ws so "wss://host/ws" becomes "https://host"
+        // strip a trailing /ws so "wss://host/ws" becomes "https://host";
+        // add the default port explicitly when none is present (the REST
+        // client derives its port from the URL string and otherwise skips).
         let strip_ws = |s: &str| s.trim_end_matches("/ws").to_string();
+        let with_port = |s: String| -> String {
+            let after_scheme = s.split_once("://").map(|x| x.1).unwrap_or(&s);
+            if after_scheme.contains(':') { s } else if s.starts_with("https://") {
+                format!("{}:443", s)
+            } else if s.starts_with("http://") {
+                format!("{}:80", s)
+            } else { s }
+        };
         if let Some(rest) = self.hub_url.strip_prefix("ws://") {
-            format!("http://{}", strip_ws(rest))
+            with_port(format!("http://{}", strip_ws(rest)))
         } else if let Some(rest) = self.hub_url.strip_prefix("wss://") {
-            format!("https://{}", strip_ws(rest))
+            with_port(format!("https://{}", strip_ws(rest)))
         } else {
             self.hub_url.clone()
         }

@@ -1,10 +1,13 @@
-# mastermind-client — dev config for the 'rig' (this host, against the local hub)
-# Loopback plain-WS = hub LEGACY auth path (x-client-cn header) — accepted
-# transition mode (Task 1.7); the rig's mTLS path (rig.crt/rig.key) is wired
-# and live-tested: flip hub_url to wss://mind.kranium.me/ws to use it.
-hub_url = "ws://127.0.0.1:7020"
+# mastermind-client — 'rig' (this host). CUTOVER to mTLS (Task 1.7 step 2):
+# identity = rig.crt/rig.key (CN=rig) via wss://mind.kranium.me/ws through
+# Caddy's require_and_verify client-auth. The legacy x-client-cn header path
+# is no longer used by the rig; the hub still accepts it for phones on <=0.3.0
+# until the final cutover.
+hub_url = "wss://mind.kranium.me/ws"
 device_id = "rig"
 caps = ["ping", "shell", "pm2"]
-cache_path = "./cache.db"       # dev; /var/lib/mastermind/cache.db in production
+cache_path = "/home/leo/homelab/mastermind/client/cache.db"
+client_cert = "/home/leo/homelab/mastermind/pki/rig.crt"
+client_key = "/home/leo/homelab/mastermind/pki/rig.key"
 shell = "/bin/sh"
 cmd_deadline_ms = 20000
