@@ -1,6 +1,11 @@
 # Mastermind WS Protocol v1 (FROZEN for client implementations)
 
-Transport: WebSocket at ws://<hub>/ws — auth via same hook as REST (x-client-cn until Caddy mTLS; MIND_TOKEN bearer webhook fallback).
+Transport: WebSocket at ws(s)://<hub>/ws — device identity is the mTLS client
+cert CN (Task 1.7): Caddy verifies the cert against the Mastermind CA and
+forwards the peer subject as X-Client-CN; the hub maps CN → device row.
+TRANSITION: direct plain-WS connections may still use the legacy x-client-cn
+header until the hub cutover (logged as spoofable). MIND_TOKEN bearer remains
+webhook-only.
 
 ## Handshake (client → server, within 5s of connect)
 {"type":"hello","v":1,"device":"<id>","caps":["ping", ...]}

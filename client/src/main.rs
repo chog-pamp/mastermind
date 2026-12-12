@@ -22,16 +22,71 @@ use cache::Cache;
 use config::Config;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::io::BufReader;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::HeaderName;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::Connector;
 
 const MAX_RESULT_BYTES: usize = 4 * 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_MIN: u64 = 1;
 const BACKOFF_MAX: u64 = 60;
+
+// --- TLS (Task 1.7: per-device mTLS client certs) ---------------------------
+// The client cert CN is the device identity at the hub (Caddy verifies it
+// against the Mastermind CA and forwards the subject DN). Roots: system store
+// (LE chain on mind.kranium.me) plus an optional extra ca_file.
+
+fn load_client_identity(cfg: &Config) -> Result<Arc<rustls::ClientConfig>, String> {
+    let cert_path = cfg.client_cert.as_deref().ok_or("use_tls requires client_cert (PEM)")?;
+    let key_path = cfg.client_key.as_deref().ok_or("use_tls requires client_key (PEM)")?;
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut BufReader::new(
+            std::fs::File::open(cert_path).map_err(|e| format!("open {cert_path}: {e}"))?,
+        ))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("parse {cert_path}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("no certificates in {cert_path}"));
+    }
+    let key = rustls_pemfile::private_key(&mut BufReader::new(
+        std::fs::File::open(key_path).map_err(|e| format!("open {key_path}: {e}"))?,
+    ))
+    .map_err(|e| format!("parse {key_path}: {e}"))?
+    .ok_or_else(|| format!("no private key in {key_path}"))?;
+
+    let mut roots = rustls::RootCertStore::empty();
+    // Native system roots first (mind.kranium.me uses a Let's Encrypt chain).
+    let native = rustls_native_certs::load_native_certs().map_err(|e| format!("native certs: {e}"))?;
+    for c in native {
+        let _ = roots.add(c);
+    }
+    if let Some(ca) = cfg.ca_file.as_deref() {
+        let extra: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(
+            std::fs::File::open(ca).map_err(|e| format!("open {ca}: {e}"))?,
+        ))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("parse {ca}: {e}"))?;
+        for c in extra {
+            roots
+                .add(c)
+                .map_err(|e| format!("add CA from {ca}: {e}"))?;
+        }
+        eprintln!("[client] added extra CA: {ca}");
+    }
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .map_err(|e| format!("tls versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)
+        .map_err(|e| format!("client cert setup: {e}"))?;
+    Ok(Arc::new(config))
+}
 
 fn truncate(s: &str) -> String {
     if s.len() <= MAX_RESULT_BYTES {
@@ -155,7 +210,26 @@ async fn run_session(cfg: &Config, cache: &Arc<Cache>) -> Result<(), bool> {
         cfg.device_id.parse().expect("device id is a valid header value"),
     );
 
-    let (ws, _resp) = match tokio_tungstenite::connect_async(request).await {
+    // Task 1.7: TLS mode builds a rustls client config with the device
+    // identity (client cert CN = device id). Plain mode keeps the LAN fallback.
+    let tls_cfg: Option<Arc<rustls::ClientConfig>> = if cfg.tls_enabled() {
+        match load_client_identity(cfg) {
+            Ok(tls) => Some(tls),
+            Err(e) => {
+                eprintln!("[client] tls config error: {e}");
+                return Err(false);
+            }
+        }
+    } else {
+        None
+    };
+    let connector = tls_cfg
+        .clone()
+        .map(Connector::Rustls)
+        .unwrap_or(Connector::Plain);
+
+    let (ws, _resp) = match tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector)).await
+    {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[client] connect failed: {e}");
@@ -208,8 +282,9 @@ async fn run_session(cfg: &Config, cache: &Arc<Cache>) -> Result<(), bool> {
     // Offline cache: snapshot the hub device list once per connection.
     let snapshot_cache = Arc::clone(cache);
     let (base, path, cn) = (cfg.http_base(), cfg.devices_path.clone(), cfg.device_id.clone());
+    let rest_tls = if cfg.tls_for_rest { tls_cfg } else { None };
     tokio::spawn(async move {
-        match http_get_json(&base, &path, &cn).await {
+        match http_get_json(&base, &path, &cn, rest_tls).await {
             Ok(v) if v.is_array() => {
                 let rows: Vec<Value> = v.as_array().cloned().unwrap_or_default();
                 match snapshot_cache.store_devices(&rows) {
@@ -271,19 +346,38 @@ async fn run_session(cfg: &Config, cache: &Arc<Cache>) -> Result<(), bool> {
     }
 }
 
-// --- tiny HTTP/1.1 GET (no reqwest: hub is plain HTTP on loopback) ----------
+// --- tiny HTTP/1.1 GET (no reqwest) — plain ws:// loopback OR https via mTLS -
 
-async fn http_get_json(base: &str, path: &str, cn: &str) -> Result<Value, String> {
+async fn http_get_json(
+    base: &str,
+    path: &str,
+    cn: &str,
+    tls: Option<Arc<rustls::ClientConfig>>,
+) -> Result<Value, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let rest = base
-        .strip_prefix("http://")
+    let (scheme, rest) = base
+        .split_once("://")
         .ok_or_else(|| format!("unsupported base: {base}"))?;
     let (host, port_s) = rest.split_once(':').ok_or_else(|| format!("no port in base: {base}"))?;
     let port: u16 = port_s.parse().map_err(|e| format!("bad port in {base}: {e}"))?;
 
-    let mut sock = tokio::net::TcpStream::connect((host, port))
+    let tcp = tokio::net::TcpStream::connect((host, port))
         .await
         .map_err(|e| format!("connect: {e}"))?;
+    let mut sock: Box<dyn AsyncReadWrite> = match (scheme, tls) {
+        ("http", _) => Box::new(tcp),
+        ("https", Some(cfg)) => {
+            let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+                .map_err(|e| format!("bad server name {host}: {e}"))?;
+            let conn = tokio_rustls::TlsConnector::from(cfg)
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| format!("tls handshake: {e}"))?;
+            Box::new(conn)
+        }
+        _ => return Err(format!("https base without a TLS config (use_tls off?): {base}")),
+    };
+
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nx-client-cn: {cn}\r\nConnection: close\r\n\r\n"
     );
@@ -304,6 +398,10 @@ async fn http_get_json(base: &str, path: &str, cn: &str) -> Result<Value, String
     };
     serde_json::from_str(&body_owned).map_err(|e| format!("bad json from {path}: {e}"))
 }
+
+// Object-safe read+write over either a TCP or a TLS stream.
+trait AsyncReadWrite: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
 
 fn dechunk(body: &str) -> String {
     let mut out = String::new();

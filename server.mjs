@@ -86,15 +86,50 @@ db.exec(readFileSync(join(ROOT, 'migrations', '004-add-rig.sql'), 'utf8'));
 db.prepare('UPDATE devices SET online = 0').run();
 
 // --- auth hook (pluggable) ------------------------------------------------
-// Placeholder for Caddy-terminated mTLS: in production the client cert is
-// verified at the proxy and its CN arrives here; CN must map to a device row.
-// Returns { device } or { error }.
+// Task 1.7 — per-device mTLS client certs. Trust order:
+//   (a) PROXY CERT PATH: header x-mind-proxy == '1' → the request came through
+//       Caddy, which verified the mTLS client cert against the Mastermind CA
+//       and set x-client-cn to the peer subject (FULL DN, e.g. "CN=pixel").
+//       We parse the CN component out of the DN server-side. Client-supplied
+//       copies of either header are stripped first — Caddy deletes + re-sets
+//       them too; this is defense in depth against direct-to-hub spoofing.
+//   (b) LEGACY PATH (TRANSITION MODE until leo confirms the phone runs
+//       v0.4.0): a bare x-client-cn header on a direct connection. SPOOFABLE.
+//       Every use is logged so the cutover audit can enumerate who still
+//       depends on it. Removal = the one follow-up task in CHANGELOG.
+//   (c) else error.
+// Caddy placeholder gives the full subject DN; extract the first CN component.
+function parseCnFromDn(dn) {
+  const m = /(?:^|,)\s*CN=("?)([^",]+)\1/i.exec(String(dn));
+  return m ? m[2] : null;
+}
+
 export function verifyCert(request) {
-  const cn = request.headers['x-client-cn']; // Caddy placeholder until mTLS lands
-  if (!cn) return { error: 'no client certificate' };
-  const device = db.prepare('SELECT id FROM devices WHERE cert_cn = ?').get(cn);
-  if (!device) return { error: `unknown certificate CN: ${cn}` };
-  return { device: device.id };
+  // Capture BEFORE stripping: for proxied traffic these are Caddy's values;
+  // for direct traffic they are client-supplied and MUST NOT be trusted.
+  const proxied = request.headers['x-mind-proxy'] === '1';
+  const rawCn = request.headers['x-client-cn'] || '';
+  delete request.headers['x-client-cn'];
+  delete request.headers['x-mind-proxy'];
+
+  if (proxied) {
+    const cn = parseCnFromDn(rawCn);
+    if (!cn) return { error: 'proxy request without a client-cert subject', authPath: 'proxy_cert' };
+    const device = db.prepare('SELECT id FROM devices WHERE cert_cn = ?').get(cn);
+    if (!device) return { error: `unknown certificate CN: ${cn}`, authPath: 'proxy_cert' };
+    return { device: device.id, authPath: 'proxy_cert', cn };
+  }
+  if (rawCn) {
+    // TRANSITION MODE — logged per request so the cutover audit is possible.
+    app.log.warn(
+      { legacyCn: rawCn, ip: request.socket?.remoteAddress ?? request.ip ?? null },
+      'LEGACY x-client-cn header auth (spoofable) — mTLS cutover pending',
+    );
+    const device = db.prepare('SELECT id FROM devices WHERE cert_cn = ?').get(rawCn);
+    if (!device) return { error: `unknown certificate CN: ${rawCn}`, authPath: 'legacy_header' };
+    return { device: device.id, authPath: 'legacy_header', cn: rawCn };
+  }
+  return { error: 'no client certificate' };
 }
 
 // Bearer fallback — ONLY for server-to-server webhooks (PhoneBox etc.),
@@ -107,8 +142,13 @@ function verifyBearer(request) {
 
 const deviceAuth = async (request, reply) => {
   const cert = verifyCert(request);
-  if (!cert.error) { request.device = cert.device; return; }
-  if (verifyBearer(request)) { request.device = '_webhook'; return; }
+  if (!cert.error) {
+    request.device = cert.device;
+    request.authPath = cert.authPath;
+    request.authCn = cert.cn ?? null;
+    return;
+  }
+  if (verifyBearer(request)) { request.device = '_webhook'; request.authPath = 'bearer'; return; }
   return reply.code(403).send({ error: cert.error });
 };
 
@@ -324,7 +364,12 @@ app.server.on('upgrade', (req, socket, head) => {
   };
   if (req.url !== '/ws') return fail(404, 'Not Found');
   const cert = verifyCert(req); // same hook as REST — device identity via CN
-  if (cert.error) return fail(401, 'Unauthorized');
+  if (cert.error) {
+    app.log.warn({ url: req.url, error: cert.error }, 'ws upgrade rejected');
+    return fail(401, 'Unauthorized');
+  }
+  // Path visibility for the cutover audit (proxy_cert vs legacy_header).
+  app.log.info({ device: cert.device, auth: cert.authPath }, 'ws upgrade auth');
   wss.handleUpgrade(req, socket, head, ws => onConnection(ws, cert.device));
 });
 
@@ -387,6 +432,15 @@ setTimeout(() => probeTick().catch(e => app.log.warn({ err: e.message }, 'probe 
   2_000).unref();
 
 app.get('/health', async () => ({ ok: true }));
+
+// Task 1.7 diagnostic: which auth path served THIS request — proxy_cert
+// (Caddy-verified mTLS), legacy_header (transition mode, spoofable) or bearer.
+app.get('/health/auth', { preHandler: deviceAuth }, async (req) => ({
+  ok: true,
+  device: req.device,
+  auth_path: req.authPath,
+  cn: req.authCn ?? null,
+}));
 
 // Network health summary (Task 1.3): online = WS heartbeat liveness,
 // reachable = ICMP probe of wg_ip. `probeable` = devices that carry a wg_ip

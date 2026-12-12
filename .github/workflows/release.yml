@@ -33,6 +33,23 @@ jobs:
         run: |
           echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/keystore/mastermind-release.keystore
 
+      # Task 1.7 — per-device mTLS: unwrap the pixel PKCS#12 (encrypted at rest
+      # in the repo with the keystore password — no extra secrets needed) and
+      # bundle it + the public CA into the APK assets. CertAuth.kt picks the
+      # bundle up at runtime: the cert IS the device identity, no header.
+      - name: Bundle mTLS device cert
+        run: |
+          mkdir -p android/app/src/main/assets
+          openssl enc -d -aes-256-cbc -pbkdf2 \
+            -pass pass:"${{ secrets.KEYSTORE_PASSWORD }}" \
+            -in android/ci/mind-client.p12.enc \
+            -out android/app/src/main/assets/mind-client.p12
+          cp pki/ca.crt android/app/src/main/assets/mind-ca.crt
+          # verify the bundle decrypts AND the p12 opens with the app's pass
+          # (p12 pass is NOT secret — it ships inside the APK, see CertAuth.kt)
+          openssl pkcs12 -info -in android/app/src/main/assets/mind-client.p12 \
+            -passin pass:"mind-pixel-cert" -noout
+
       - name: Build signed release APK
         working-directory: android
         env:

@@ -7,3 +7,9 @@ core.*
 client/target/
 client/cache.db
 client/cache.db-*
+# Task 1.7 PKI — private material NEVER in git; only the public CA cert
+pki/*
+!pki/ca.crt
+# decrypted CI cert bundle lands here at build time, never committed
+android/app/src/main/assets/mind-client.p12
+android/app/src/main/assets/mind-ca.crt

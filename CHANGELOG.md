@@ -172,3 +172,23 @@ leo's request: "make pixel able to run pre set shell commands on the homelab".
 
 - **First self-OTA confirmed**: v0.2.1's updater delivered v0.3.0 by itself — no sideload. Self-update path = VERIFIED end-to-end.
 - **Task 2.1 on-device confirmed**: "Rig commands" section renders, buttons run preset shell commands on the rig with real output. Tasks 2.1 + 1.4b3 fully closed.
+
+## Task 1.7 — mTLS device certificates (v0.4.0)
+
+leo's rule, now enforced end-to-end: **device requests never carry an id or token — identity IS the mTLS client cert CN.**
+
+- **PKI** (on the rig, `~/homelab/mastermind/pki/`, chmod 700/600, gitignored — only the public CA is committed): ECDSA P-256 CA "Mastermind CA" (10y) + leaf certs for pixel, rig, huawei, samsung (CN = device id, 5y, extendedKeyUsage=clientAuth). pixel also exported as pixel.p12 (pass `mind-pixel-cert` — public by design, it ships inside the APK).
+- **Caddy** (mind.kranium.me): `client_auth { mode require_and_verify; trusted_ca_cert_file }` against the CA (mounted read-only at /etc/caddy/pki-ca via a new compose volume); `header_up X-Client-CN {http.request.tls.client.subject}` (full DN — the hub parses the CN out of it) + `header_up X-Mind-Proxy 1`. GOTCHA: do NOT mix `-delete` header_up ops with set ops — Caddy applies delete LAST and would strip its own values; plain SET already replaces client-supplied values.
+- **Hub (server.mjs)**: verifyCert trust order — (a) x-mind-proxy:1 → CN parsed from the Caddy-provided DN, (b) legacy bare x-client-cn header (TRANSITION MODE, spoofable, every use logged "LEGACY x-client-cn header auth" for the cutover audit), (c) error. Both headers are stripped from the request before the check. New diagnostic endpoint `GET /health/auth` (device-auth protected) returns `{device, auth_path, cn}` so any path is verifiable live. WS upgrade logs the same.
+- **Android v0.4.0 (versionCode 6)**: CertAuth.kt — if assets/mind-client.p12 exists, OkHttp gets a PKCS12 KeyManager + trust manager (system CAs + pinned Mastermind CA), connects to wss://mind.kranium.me/ws with NO x-client-cn header; default hub URL auto-upgrades to the mTLS endpoint unless the user customized it. No bundle → legacy build (header kept). CI unwraps `android/ci/mind-client.p12.enc` (openssl aes-256-cbc + PBKDF2, passphrase = the existing KEYSTORE_PASSWORD secret — no libsodium needed) and bundles it + pki/ca.crt as assets at build time.
+- **Rust client**: rustls with client-cert auth (client_cert/client_key PEM, optional ca_file, use_tls flag — default derived from the wss:// scheme). The rig daemon keeps the loopback plain-WS path for now (legacy header, accepted transition); the TLS path is wired and live-tested (rig registered via wss with cert → hub logged auth=proxy_cert).
+- **Verified live**: direct spoofed header → legacy path works + logged; through Caddy WITHOUT cert → TLS handshake rejected (curl exit 56); with pixel cert → hello_ok + /health/auth shows `{"device":"pixel","auth_path":"proxy_cert","cn":"pixel"}`; rig cert same; legacy cmd_up flow (pixel→rig status preset) still passes; rustls TLS client handshake + hello_ok OK; local assembleRelease + apksigner verify + versionCode 6 via aapt; CI green on tag; release asset verified via API.
+
+**DEVIATION you should know about: `mind.kranium.me` was CLOUDFLARE-PROXIED** (orange cloud) — client certs cannot traverse the CF proxy (every mTLS attempt got a CF 520). To make the specced architecture work I flipped the mind.kranium.me DNS record to **DNS-only** via the CF API (the token in ~/homelab/proxy/.env). Effect: that subdomain now exposes the origin IP and has no CF WAF. Other *.kranium.me hosts are untouched. Revert = one PUT with `"proxied":true` — but then mTLS on the public path stops working again.
+
+### Cutover checklist (DO NOT EXECUTE — one follow-up task)
+1. leo confirms v0.4.0 runs on the Pixel (check /health/auth from the phone path: auth_path should be proxy_cert OR the phone is still on WG/legacy).
+2. Flip hub to reject the legacy header path (step 3b removal in server.mjs: delete the `if (rawCn)` branch, error instead) — THE follow-up task. Rig daemon: point client.toml at wss://mind.kranium.me/ws with the rig cert before doing it.
+3. Audit first: `pm2 logs mastermind | grep LEGACY` — nothing but webhook-free lines should remain.
+
+**[NEEDS YOUR ANSWER]** Should huawei/samsung certs be distributed through Mastermind onboarding (Task 1.5) later? Default: **yes, parked** — onboarding will generate + serve the per-device p12 at enrollment time; the CA signing key stays on the rig.

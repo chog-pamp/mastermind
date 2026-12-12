@@ -19,9 +19,24 @@ pub struct Config {
     /// Local SQLite offline cache location.
     #[serde(default = "default_cache_path")]
     pub cache_path: String,
-    /// mTLS client cert (PEM). Placeholder — unused while transport is plain WS.
+    /// mTLS client cert chain (PEM) + key (PEM). REQUIRED when use_tls is
+    /// true (Task 1.7): the cert CN is the device identity at the hub.
     #[serde(default)]
     pub client_cert: Option<String>,
+    #[serde(default)]
+    pub client_key: Option<String>,
+    /// Explicit TLS switch. None → derive from the hub_url scheme
+    /// (wss:// = TLS, ws:// = plain). Set `use_tls = false` to force the LAN
+    /// plain-WS fallback (loopback testing on the rig).
+    #[serde(default)]
+    pub use_tls: Option<bool>,
+    /// Extra CA file (PEM) to trust IN ADDITION to system roots — e.g. the
+    /// Mastermind CA when testing against a non-LE endpoint.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// Optional mTLS for the REST /devices refresh too (reuses the same cert).
+    #[serde(default = "default_true")]
+    pub tls_for_rest: bool,
     /// Shell used for the `shell` action.
     #[serde(default = "default_shell")]
     pub shell: String,
@@ -44,6 +59,9 @@ fn default_shell() -> String {
 }
 fn default_cmd_deadline_ms() -> u64 {
     20_000
+}
+fn default_true() -> bool {
+    true
 }
 fn default_devices_path() -> String {
     "/devices".into()
@@ -69,12 +87,20 @@ impl Config {
         }
     }
 
+    /// Whether the WS connection should use TLS: explicit flag wins, else the
+    /// hub_url scheme decides (wss:// = TLS, ws:// = plain).
+    pub fn tls_enabled(&self) -> bool {
+        self.use_tls.unwrap_or_else(|| self.hub_url.starts_with("wss://"))
+    }
+
     /// http(s) base derived from hub_url (scheme swap) for REST cache refresh.
     pub fn http_base(&self) -> String {
+        // strip a trailing /ws so "wss://host/ws" becomes "https://host"
+        let strip_ws = |s: &str| s.trim_end_matches("/ws").to_string();
         if let Some(rest) = self.hub_url.strip_prefix("ws://") {
-            format!("http://{rest}")
+            format!("http://{}", strip_ws(rest))
         } else if let Some(rest) = self.hub_url.strip_prefix("wss://") {
-            format!("https://{rest}")
+            format!("https://{}", strip_ws(rest))
         } else {
             self.hub_url.clone()
         }

@@ -111,6 +111,7 @@ class MastermindService : Service() {
     private val ackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var http: OkHttpClient
+    private var certMode = false // Task 1.7: cert bundle present → mTLS identity
     private var loopStarted = false
     private var updateLoopStarted = false
     @Volatile private var activeWs: WebSocket? = null
@@ -121,12 +122,14 @@ class MastermindService : Service() {
         super.onCreate()
         instance = this
         cache = CacheDb(this)
-        http = OkHttpClient.Builder()
-            // Transport-level keepalive (WS pings handled by the hub's ws lib);
-            // protocol heartbeats stay JSON frames per PROTOCOL.md.
-            .pingInterval(20, TimeUnit.SECONDS)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .build()
+        http = CertAuth.build(this)?.also { certMode = true }
+            // No cert bundle (or broken one) → legacy build: identity via header.
+            ?: OkHttpClient.Builder()
+                // Transport-level keepalive (WS pings handled by the hub's ws lib);
+                // protocol heartbeats stay JSON frames per PROTOCOL.md.
+                .pingInterval(20, TimeUnit.SECONDS)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .build()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -172,11 +175,12 @@ class MastermindService : Service() {
     private suspend fun runSession(cfg: ClientConfig): Boolean {
         val inbound = Channel<String>(capacity = Channel.BUFFERED)
         var hbJob: Job? = null
+        // Cert bundle present → the cert IS the identity (no header). Legacy
+        // builds keep x-client-cn (transition mode until the hub cutover).
+        val rb = Request.Builder().url(cfg.wsUrl())
+        if (!certMode) rb.header("x-client-cn", cfg.deviceId)
         val ws = http.newWebSocket(
-            Request.Builder()
-                .url(cfg.wsUrl())
-                .header("x-client-cn", cfg.deviceId)
-                .build(),
+            rb.build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     // Handshake: hello within 5s of connect (hub closes 4401 otherwise).
@@ -648,7 +652,7 @@ class MastermindService : Service() {
         try {
             val req = Request.Builder()
                 .url(cfg.httpBase() + "/devices")
-                .header("x-client-cn", cfg.deviceId)
+                .apply { if (!certMode) header("x-client-cn", cfg.deviceId) }
                 .build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use

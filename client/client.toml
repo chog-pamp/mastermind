@@ -1,4 +1,7 @@
 # mastermind-client — dev config for the 'rig' (this host, against the local hub)
+# Loopback plain-WS = hub LEGACY auth path (x-client-cn header) — accepted
+# transition mode (Task 1.7); the rig's mTLS path (rig.crt/rig.key) is wired
+# and live-tested: flip hub_url to wss://mind.kranium.me/ws to use it.
 hub_url = "ws://127.0.0.1:7020"
 device_id = "rig"
 caps = ["ping", "shell", "pm2"]

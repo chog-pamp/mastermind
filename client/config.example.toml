@@ -1,8 +1,16 @@
 # mastermind-client — example config (copy to /etc/mastermind/client.toml)
-# The client cert path is a PLACEHOLDER: the hub currently authenticates via
-# the x-client-cn header (mTLS terminated by Caddy later) — plain WS now.
-hub_url = "wss://mastermind.kranium.me"
+hub_url = "wss://mind.kranium.me/ws"
 device_id = "rig"
+
+# Task 1.7 — per-device mTLS: the cert CN IS the device identity. With TLS on,
+# the hub maps the cert (via Caddy) to the device row; the x-client-cn header
+# is only a legacy fallback for plain-WS loopback connections.
+client_cert = "/etc/mastermind/rig.crt"   # PEM, CN must equal device_id
+client_key  = "/etc/mastermind/rig.key"   # PEM
+# use_tls = true                          # default: derived from the scheme
+# ca_file = ""                            # extra CA (PEM) beyond system roots
+# tls_for_rest = true                     # mTLS for the /devices refresh too
+
 # caps defaults to ["ping","shell","pm2"]
 # cache_path defaults to /var/lib/mastermind/cache.db
 # shell defaults to /bin/sh
