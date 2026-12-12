@@ -208,3 +208,7 @@ WireGuard-style onboarding, decided defaults flagged below: **the hub generates 
 **[NEEDS YOUR ANSWER]** Confirm the two defaults: (1) WireGuard-style hub-generated keys — hub generates cert + WG keypair and hands them once via QR (single-use, 15-min, revocable). (2) Enroll UI lives in the PIXEL app — the authorizing device shows the QR from its own app. Both shipped as specced defaults; say the word to change either.
 
 **[NEEDS YOUR ANSWER]** WG config delivery on the new device is clipboard + Downloads file (the WireGuard app has no import intent). Acceptable, or do you want a deep-link/QR-of-the-WG-config path later?
+
+## leo's decision (2026-12-12): legacy WG peers stay
+
+wg0 currently has Pixel (10.8.0.2), Pixel X (10.8.0.3), Desktop (10.8.0.4). leo confirmed .3 and .4 are in active use — KEEP as legacy, not unauthorized. They are wg-only peers without Mastermind identity (fine: the hub's auth gate is per-service, and mTLS covers hub access).
