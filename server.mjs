@@ -17,8 +17,10 @@ process.loadEnvFile(); // .env — MIND_TOKEN lives here, never in code
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7020);
-// Default binds all interfaces so VPN peers can reach the hub directly (wg0 10.8.0.1).
-// The auth hook still gates everything — bind host is NOT the security boundary.
+// CUTOVER (v0.7.0): bind stays 0.0.0.0 (the Caddy container reaches the hub
+// over the docker bridge), but every request must carry MIND_PROXY_SECRET —
+// a random token only Caddy knows (header_up X-Mind-Proxy <secret>). A
+// direct caller on the WG/LAN cannot guess it, so header spoofing dies.
 const HOST = process.env.HOST || '0.0.0.0';
 
 // Protocol constants — mirrored in docs/PROTOCOL.md, do not change casually.
@@ -188,35 +190,25 @@ function parseCnFromDn(dn) {
 }
 
 export function verifyCert(request) {
-  // Capture BEFORE stripping: for proxied traffic these are Caddy's values;
-  // for direct traffic they are client-supplied and MUST NOT be trusted.
-  const proxied = request.headers['x-mind-proxy'] === '1';
+  // CUTOVER (v0.7.0): the legacy x-client-cn header path is GONE. Only
+  // requests carrying MIND_PROXY_SECRET (Caddy injects it after verifying
+  // the client cert) authenticate; the hub parses CN= from the forwarded
+  // subject DN. A direct caller on the WG/LAN cannot forge the secret.
+  const proxyOk = (request.headers['x-mind-proxy'] || '') === (process.env.MIND_PROXY_SECRET || '');
   const rawCn = request.headers['x-client-cn'] || '';
   delete request.headers['x-client-cn'];
   delete request.headers['x-mind-proxy'];
-
-  if (proxied) {
-    const cn = parseCnFromDn(rawCn);
-    if (!cn) return { error: 'proxy request without a client-cert subject', authPath: 'proxy_cert' };
-    const device = db.prepare('SELECT id FROM devices WHERE cert_cn = ?').get(cn);
-    if (!device) return { error: `unknown certificate CN: ${cn}`, authPath: 'proxy_cert' };
-    // Task 1.5: the FIRST cert-authenticated contact from an enrolled device
-    // marks its pending enrollment used. Cert path only — the legacy header
-    // is spoofable and must not gate enrollment state.
-    markEnrollmentUsed(device.id);
-    return { device: device.id, authPath: 'proxy_cert', cn };
+  if (!proxyOk || !process.env.MIND_PROXY_SECRET) {
+    return { error: 'no verified client certificate' };
   }
-  if (rawCn) {
-    // TRANSITION MODE — logged per request so the cutover audit is possible.
-    app.log.warn(
-      { legacyCn: rawCn, ip: request.socket?.remoteAddress ?? request.ip ?? null },
-      'LEGACY x-client-cn header auth (spoofable) — mTLS cutover pending',
-    );
-    const device = db.prepare('SELECT id FROM devices WHERE cert_cn = ?').get(rawCn);
-    if (!device) return { error: `unknown certificate CN: ${rawCn}`, authPath: 'legacy_header' };
-    return { device: device.id, authPath: 'legacy_header', cn: rawCn };
-  }
-  return { error: 'no client certificate' };
+  const cn = parseCnFromDn(rawCn);
+  if (!cn) return { error: 'proxy request without a client-cert subject' };
+  const device = db.prepare('SELECT id FROM devices WHERE cert_cn = ?').get(cn);
+  if (!device) return { error: `unknown certificate CN: ${cn}` };
+  // Task 1.5: the FIRST cert-authenticated contact from an enrolled device
+  // marks its pending enrollment used.
+  markEnrollmentUsed(device.id);
+  return { device: device.id, authPath: 'proxy_cert', cn };
 }
 
 // Bearer fallback — ONLY for server-to-server webhooks (PhoneBox etc.),
