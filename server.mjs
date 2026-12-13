@@ -6,7 +6,7 @@
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
 import { WebSocket, WebSocketServer } from 'ws';
-import { randomUUID, randomBytes } from 'node:crypto';
+import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import zlib from 'node:zlib';
@@ -89,6 +89,81 @@ db.exec(readFileSync(join(ROOT, 'migrations', '005-enrollments.sql'), 'utf8'));
 // Task 1.8: global clipboard history (see migrations/006). Last 50 rows are
 // kept — the prune runs on every insert, so the table never grows unbounded.
 db.exec(readFileSync(join(ROOT, 'migrations', '006-clip.sql'), 'utf8'));
+
+// Task 2.0a: device trust tiers + control matrix (see migrations/007-trust.sql).
+// can_enroll gates enrollment authority; pin_hash carries a scrypt hash (never
+// the PIN); cmd_acl is the per-device control matrix (absent row = allowed,
+// allowed=0 row = denied). The .sql file documents shape; this in-code
+// migration is what actually runs at every boot.
+function migrate007() {
+  const cols = new Set(db.pragma('table_info(devices)').map(c => c.name));
+  if (!cols.has('can_enroll')) db.exec('ALTER TABLE devices ADD COLUMN can_enroll INTEGER DEFAULT 0');
+  if (!cols.has('pin_hash')) db.exec('ALTER TABLE devices ADD COLUMN pin_hash TEXT');
+  db.exec(`CREATE TABLE IF NOT EXISTS cmd_acl (
+    source_device TEXT NOT NULL,
+    target_device TEXT NOT NULL,
+    allowed       INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (source_device, target_device))`);
+  // Seed ONCE (config flag guards it so later admin edits survive restarts):
+  // (1) enrollment authority to rig + pixel; (2) the presets.json 'acl'
+  // materialized into cmd_acl — a source whose acl list omits a target gets a
+  // denial row, preserving the old default-deny posture. After this boot the
+  // matrix is live data: POST /trust/acl is the only way it changes.
+  if (!db.prepare('SELECT 1 FROM config WHERE key = ?').get('trust_seeded_v007')) {
+    const seed = db.transaction(() => {
+      db.prepare('UPDATE devices SET can_enroll = 1 WHERE id IN (?, ?)').run('rig', 'pixel');
+      const { acl = {} } = loadPresets();
+      const targets = db.prepare('SELECT id FROM devices').all().map(r => r.id);
+      const deny = db.prepare(
+        'INSERT OR IGNORE INTO cmd_acl (source_device, target_device, allowed) VALUES (?, ?, 0)');
+      for (const [source, allowed] of Object.entries(acl)) {
+        if (!Array.isArray(allowed)) continue;
+        for (const t of targets) {
+          if (t !== source && !allowed.includes(t)) deny.run(source, t);
+        }
+      }
+      db.prepare('INSERT INTO config (key, value) VALUES (?, ?)')
+        .run('trust_seeded_v007', new Date().toISOString());
+    });
+    seed();
+    console.log('[mastermind] trust seeded: can_enroll rig+pixel, cmd_acl from presets.json');
+  }
+}
+migrate007();
+
+// --- trust helpers (Task 2.0a) ---------------------------------------------
+const scryptN = 16384, scryptR = 8, scryptP = 1, scryptKeyLen = 32;
+
+// Hash a 4-8 digit PIN with scrypt (random salt). Stored format:
+// "scrypt$<saltHex>$<hashHex>" — the PIN itself is NEVER stored or logged.
+function hashPin(pin) {
+  const salt = randomBytes(16);
+  const key = scryptSync(pin, salt, scryptKeyLen, { N: scryptN, r: scryptR, p: scryptP });
+  return `scrypt$${salt.toString('hex')}$${key.toString('hex')}`;
+}
+
+function verifyPin(pin, stored) {
+  if (typeof stored !== 'string') return false;
+  const [scheme, saltHex, hashHex] = stored.split('$');
+  if (scheme !== 'scrypt' || !saltHex || !hashHex) return false;
+  const expected = Buffer.from(hashHex, 'hex');
+  const actual = scryptSync(pin, Buffer.from(saltHex, 'hex'), expected.length,
+    { N: scryptN, r: scryptR, p: scryptP });
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+const getDeviceTrust = db.prepare('SELECT id, can_enroll, pin_hash FROM devices WHERE id = ?');
+const canEnroll = device => getDeviceTrust.get(device)?.can_enroll === 1;
+const hasPin = device => !!getDeviceTrust.get(device)?.pin_hash;
+
+// Anti-lockout: at least one device must always hold enrollment authority,
+// otherwise a compromised/rerolled fleet could never enroll anything again.
+function wouldRemoveLastEnroller(device) {
+  if (canEnroll(device) !== true) return false;
+  const others = db.prepare('SELECT COUNT(*) c FROM devices WHERE can_enroll = 1 AND id != ?')
+    .get(device).c;
+  return others === 0;
+}
 
 // Crash recovery: in-memory liveness is lost on restart — nothing is online.
 db.prepare('UPDATE devices SET online = 0').run();
@@ -290,9 +365,13 @@ function onConnection(ws, cnDevice) {
       // clients that read strictly one frame are unaffected by later frames.
       sendFrame(ws, { type: 'hello_ok', heartbeat_interval: HEARTBEAT_INTERVAL });
       const { presets = [] } = loadPresets();
+      // v1.3: the catalog now also carries `destructive` so clients can gate
+      // the tap with a PIN prompt before the cmd_up leaves the device.
       sendFrame(ws, {
         type: 'presets',
-        presets: presets.map(p => ({ name: p.name, label: p.label })),
+        presets: presets.map(p => ({
+          name: p.name, label: p.label, destructive: p.destructive === true,
+        })),
       });
       // v1.2 catch-up: after hello_ok + presets (frame-order HARD RULE), the
       // newest known clip follows so a reconnecting device is current at once.
@@ -330,21 +409,47 @@ function onConnection(ws, cnDevice) {
       }
       case 'cmd_up': {
         // v1.1 (additive, device → hub): run a PRESET shell command on another
-        // device. { type:'cmd_up', id?, target, preset } → ack_up { id, ok, result }.
+        // device. { type:'cmd_up', id?, target, preset, pin? } → ack_up { id, ok, result }.
+        // v1.3 (Task 2.0a): the per-device control matrix `cmd_acl` now owns
+        // source→target authorization — an explicit allowed=0 row DENIES, an
+        // absent row ALLOWS (open default for a personal fleet). presets.json
+        // was materialized into cmd_acl at the 007 seed; /trust/acl edits it.
+        // Also: a preset flagged `destructive: true` targeting a device with a
+        // pin_hash set REQUIRES msg.pin (scrypt-verified here, hub-side — the
+        // PIN never reaches the target device or any log).
         const upId = (typeof msg.id === 'string' && msg.id.length > 0) ? msg.id : randomUUID();
         const target = typeof msg.target === 'string' ? msg.target : '';
         const presetName = typeof msg.preset === 'string' ? msg.preset : '';
-        const { acl = {}, presets = [] } = loadPresets();
+        const { presets = [] } = loadPresets();
         const preset = presets.find(p => p.name === presetName);
-        const allowed = Array.isArray(acl[deviceId]) && acl[deviceId].includes(target);
-        if (!target || !preset || !allowed) {
+        const denied = target
+          ? !!db.prepare(
+              'SELECT 1 FROM cmd_acl WHERE source_device = ? AND target_device = ? AND allowed = 0'
+            ).get(deviceId, target)
+          : false;
+        if (!target || !preset || denied) {
           const err = !target
             ? 'missing target'
             : !preset
               ? `unknown preset: ${presetName || '(none)'}`
-              : `target ${target} not allowed for ${deviceId}`;
-          app.log.warn({ from: deviceId, target, preset: presetName }, `cmd_up denied: ${err}`);
+              : `target ${target} denied for ${deviceId} (cmd_acl)`;
+          app.log.warn({ from: deviceId, to: target, preset: presetName }, `cmd_up denied: ${err}`);
           return sendFrame(ws, { type: 'ack_up', id: upId, ok: false, result: { error: err } });
+        }
+        const upResult = { error: '' };
+        if (preset.destructive === true && hasPin(target)) {
+          const stored = getDeviceTrust.get(target).pin_hash;
+          const pin = typeof msg.pin === 'string' ? msg.pin : '';
+          if (!pin) upResult.error = 'pin required for destructive preset';
+          else if (!verifyPin(pin, stored)) upResult.error = 'pin invalid';
+          if (upResult.error) {
+            app.log.warn(
+              { from: deviceId, to: target, preset: presetName },
+              `cmd_up pin gate: ${upResult.error}`);
+            return sendFrame(ws, {
+              type: 'ack_up', id: upId, ok: false, result: upResult,
+            });
+          }
         }
         const tws = sockets.get(target);
         if (!tws || tws.readyState !== WebSocket.OPEN) {
@@ -620,7 +725,17 @@ setInterval(() => {
   }
 }, 60_000).unref();
 
-app.post('/enroll', { preHandler: deviceAuth }, async (req, reply) => {
+// Task 2.0a: enrollment authority is THE gated privilege — only can_enroll=1
+// devices may mint or revoke certificates (a stolen phone without the flag
+// cannot enroll itself into the fleet). Bearer/webhook callers are rejected
+// here too: enrollment is a device action, never a webhook action.
+const requireEnroller = async (request, reply) => {
+  if (request.device === '_webhook' || !canEnroll(request.device)) {
+    return reply.code(403).send({ error: 'enrollment requires can_enroll device' });
+  }
+};
+
+app.post('/enroll', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
   const { deviceId } = req.body || {};
   if (typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{2,32}$/.test(deviceId)) {
     return reply.code(400).send({ error: 'deviceId must match [A-Za-z0-9_-]{2,32}' });
@@ -695,12 +810,90 @@ app.get('/enroll/:id/status', { preHandler: deviceAuth }, async (req, reply) => 
   };
 });
 
-app.post('/enroll/:id/revoke', { preHandler: deviceAuth }, async (req, reply) => {
+app.post('/enroll/:id/revoke', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
   const row = db.prepare('SELECT * FROM enrollments WHERE id = ?').get(req.params.id);
   if (!row) return reply.code(404).send({ error: 'unknown enrollment' });
   if (row.revoked) return { ok: true, already_revoked: true };
   killEnrollment(row, `revoked by ${req.device}`);
   return { ok: true };
+});
+
+// --- Task 2.0a: trust admin endpoints ---------------------------------------
+// All device-auth, and the CALLER must hold enrollment authority (can_enroll=1)
+// — the same devices that may mint certs may edit the trust config. The PIN is
+// accepted in a request body and immediately hashed; it is NEVER stored,
+// logged, or returned.
+
+app.get('/trust', { preHandler: [deviceAuth, requireEnroller] }, async () => ({
+  devices: db.prepare('SELECT id, can_enroll, pin_hash FROM devices ORDER BY id').all()
+    .map(d => ({ id: d.id, can_enroll: d.can_enroll === 1, has_pin: !!d.pin_hash })),
+  cmd_acl: db.prepare('SELECT source_device, target_device, allowed FROM cmd_acl ORDER BY source_device, target_device').all()
+    .map(r => ({ source: r.source_device, target: r.target_device, allowed: r.allowed === 1 })),
+}));
+
+app.post('/trust/enroll-flag', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const { device, can_enroll } = req.body || {};
+  if (typeof device !== 'string' || !db.prepare('SELECT 1 FROM devices WHERE id = ?').get(device)) {
+    return reply.code(404).send({ error: 'unknown device' });
+  }
+  if (typeof can_enroll !== 'boolean') {
+    return reply.code(400).send({ error: 'can_enroll must be true|false' });
+  }
+  if (!can_enroll && wouldRemoveLastEnroller(device)) {
+    return reply.code(403).send({ error: 'cannot remove the last can_enroll device' });
+  }
+  db.prepare('UPDATE devices SET can_enroll = ? WHERE id = ?').run(can_enroll ? 1 : 0, device);
+  app.log.info({ by: req.device, device, can_enroll }, 'can_enroll flag changed');
+  return { ok: true, device, can_enroll };
+});
+
+app.post('/trust/acl', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const { source, target, allowed } = req.body || {};
+  for (const d of [source, target]) {
+    if (typeof d !== 'string' || !db.prepare('SELECT 1 FROM devices WHERE id = ?').get(d)) {
+      return reply.code(404).send({ error: `unknown device: ${String(d)}` });
+    }
+  }
+  if (typeof allowed !== 'boolean') {
+    return reply.code(400).send({ error: 'allowed must be true|false' });
+  }
+  // Matrix semantics: allowed=false inserts the explicit DENIAL row; allowed=
+  // true deletes it (absent row = allowed). No allow rows are stored — the
+  // open default for a personal fleet needs no row.
+  if (allowed) {
+    db.prepare('DELETE FROM cmd_acl WHERE source_device = ? AND target_device = ?')
+      .run(source, target);
+  } else {
+    db.prepare(`INSERT INTO cmd_acl (source_device, target_device, allowed)
+                VALUES (?, ?, 0)
+                ON CONFLICT (source_device, target_device) DO UPDATE SET allowed = 0`)
+      .run(source, target);
+  }
+  app.log.info({ by: req.device, source, target, allowed }, 'cmd_acl changed');
+  return { ok: true, source, target, allowed };
+});
+
+app.post('/trust/pin', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const { device, pin } = req.body || {};
+  if (typeof device !== 'string' || !db.prepare('SELECT 1 FROM devices WHERE id = ?').get(device)) {
+    return reply.code(404).send({ error: 'unknown device' });
+  }
+  if (typeof pin !== 'string' || !/^[0-9]{4,8}$/.test(pin)) {
+    return reply.code(400).send({ error: 'pin must be 4-8 digits' });
+  }
+  db.prepare('UPDATE devices SET pin_hash = ? WHERE id = ?').run(hashPin(pin), device);
+  app.log.info({ by: req.device, device }, 'destructive PIN set (hash stored)');
+  return { ok: true, device, has_pin: true };
+});
+
+app.delete('/trust/pin', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const { device } = req.body || {};
+  if (typeof device !== 'string' || !db.prepare('SELECT 1 FROM devices WHERE id = ?').get(device)) {
+    return reply.code(404).send({ error: 'unknown device' });
+  }
+  db.prepare('UPDATE devices SET pin_hash = NULL WHERE id = ?').run(device);
+  app.log.info({ by: req.device, device }, 'destructive PIN cleared');
+  return { ok: true, device, has_pin: false };
 });
 
 app.get('/devices', { preHandler: deviceAuth }, async () =>

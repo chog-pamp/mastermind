@@ -72,3 +72,35 @@ Desktop clipboard write on the rig is via `wl-copy` (Wayland) with `xclip`
 (X11) fallback, discovered at daemon startup; with no desktop session the
 daemon logs a warning and drops inbound clips. The rig's clipboard can be
 PULLED from the phone via the `clip-read` preset (existing cmd_up path).
+
+## v1.3 (additive — device trust tiers, Task 2.0a)
+
+REST surface (device-auth; all /trust *write* endpoints AND GET /trust require
+the CALLER to hold `can_enroll=1`):
+
+- `GET /trust` → `{ devices: [{ id, can_enroll, has_pin }],
+  cmd_acl: [{ source, target, allowed }] }` — only DENIAL rows (allowed=false)
+  are meaningful; an absent row means ALLOWED (open default, personal fleet).
+- `POST /trust/enroll-flag { device, can_enroll: bool }` — flip a device's
+  enrollment authority. REFUSES (403) the change that would leave NO device
+  with can_enroll=1 (anti-lockout).
+- `POST /trust/acl { source, target, allowed: bool }` — false inserts the
+  explicit denial row; true deletes it.
+- `POST /trust/pin { device, pin }` — PIN is 4-8 digits, hashed (scrypt)
+  server-side, NEVER stored/returned in the clear.
+- `DELETE /trust/pin { device }` — clear it.
+- `POST /enroll` and `POST /enroll/:id/revoke` now 403 for devices without
+  `can_enroll=1` ("enrollment requires can_enroll device").
+
+WS changes (both additive, old clients unaffected):
+
+- `presets` catalog entries now also carry `destructive: bool`.
+- `cmd_up` accepts an optional `pin` field: when the named preset is flagged
+  `destructive` AND the TARGET device has a pin_hash stored, the hub verifies
+  msg.pin (scrypt) BEFORE dispatch; without a pin → `ack_up ok:false
+  'pin required for destructive preset'`, wrong pin → `'pin invalid'`.
+  Verification is hub-side only — the target device never sees the PIN and
+  the Rust client needs no changes.
+- Source→target authorization moved from the presets.json `acl` map to the
+  `cmd_acl` table (materialized once from presets.json at migration; edited
+  via POST /trust/acl afterwards). Denial is logged {from, to, preset}.

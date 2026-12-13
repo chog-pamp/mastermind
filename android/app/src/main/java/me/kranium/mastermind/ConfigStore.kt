@@ -32,6 +32,12 @@ object ConfigStore {
     private const val PREFS = "mastermind"
     private const val KEY_URL = "hub_url"
     private const val KEY_DEVICE = "device_id"
+    // Task 2.0a — local destructive PIN. Stored as a salted PBKDF2 hash, never
+    // the plaintext. The plaintext exists only transiently: typed into the PIN
+    // dialog, checked here, and (if matching) attached to the cmd_up payload so
+    // the HUB can verify it against the TARGET device's scrypt pin_hash.
+    private const val KEY_PIN = "pin_hash"
+    private const val PIN_ITERS = 32768
 
     fun load(ctx: Context): ClientConfig {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -53,5 +59,52 @@ object ConfigStore {
             .putString(KEY_URL, cfg.hubUrl.trim())
             .putString(KEY_DEVICE, cfg.deviceId.trim())
             .apply()
+    }
+
+    // --- Task 2.0a local destructive PIN -----------------------------------
+
+    private fun prefs(ctx: Context) =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun hasLocalPin(ctx: Context): Boolean =
+        !prefs(ctx).getString(KEY_PIN, null).isNullOrBlank()
+
+    /** Set the local destructive PIN (4-8 digits validated by the caller). */
+    fun setLocalPin(ctx: Context, pin: String) {
+        val salt = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val hash = pbkdf2(pin, salt)
+        prefs(ctx).edit()
+            .putString(KEY_PIN, "pbkdf2$PIN_ITERS$${toHex(salt)}${toHex(hash)}")
+            .apply()
+    }
+
+    fun clearLocalPin(ctx: Context) {
+        prefs(ctx).edit().remove(KEY_PIN).apply()
+    }
+
+    /** Constant-time-ish check of a typed PIN against the stored hash. */
+    fun verifyLocalPin(ctx: Context, pin: String): Boolean {
+        val stored = prefs(ctx).getString(KEY_PIN, null) ?: return false
+        val parts = stored.split("$")
+        if (parts.size != 4 || parts[0] != "pbkdf2") return false
+        val iters = parts[1].toIntOrNull() ?: return false
+        return runCatching {
+            pbkdf2(pin, fromHex(parts[2]), iters)
+                .contentEquals(fromHex(parts[3]))
+        }.getOrDefault(false)
+    }
+
+    private fun pbkdf2(pin: String, salt: ByteArray, iters: Int = PIN_ITERS): ByteArray {
+        val spec = javax.crypto.spec.PBEKeySpec(pin.toCharArray(), salt, iters, 256)
+        val f = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        return f.generateSecret(spec).encoded
+    }
+
+    // Plain hex helpers (stdlib hexToByteArray needs an experimental opt-in).
+    private fun toHex(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it) }
+
+    private fun fromHex(s: String): ByteArray = ByteArray(s.length / 2) { i ->
+        ((Character.digit(s[i * 2], 16) shl 4) + Character.digit(s[i * 2 + 1], 16)).toByte()
     }
 }

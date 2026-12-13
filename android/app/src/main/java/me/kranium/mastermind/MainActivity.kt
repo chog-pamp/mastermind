@@ -26,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -88,6 +89,37 @@ fun ConfigScreen() {
     var joinText by remember { mutableStateOf("") }
     var joinMsg by remember { mutableStateOf<String?>(null) }
     var joinBusy by remember { mutableStateOf(false) }
+
+    // Task 2.0a — device trust tiers. canEnroll: null = unknown (fetch in
+    // flight), false = GET /trust said 403 (no enrollment authority — the
+    // Trust section and the Enroll button hide), true = full Trust UI.
+    var canEnroll by remember { mutableStateOf<Boolean?>(null) }
+    var trust by remember { mutableStateOf<Trust.State?>(null) }
+    var trustMsg by remember { mutableStateOf<String?>(null) }
+    var hasLocalPin by remember { mutableStateOf(ConfigStore.hasLocalPin(ctx)) }
+    // Destructive-preset PIN prompt (Rig commands section).
+    var pinFor by remember { mutableStateOf<PresetInfo?>(null) }
+    var pinEntry by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf<String?>(null) }
+    // Local PIN set/clear dialog (Trust section).
+    var showPinSet by remember { mutableStateOf(false) }
+    var pinSetEntry by remember { mutableStateOf("") }
+
+    fun refreshTrust() {
+        Thread {
+            try {
+                val s = Trust.get(ctx)
+                canEnroll = s != null
+                trust = s
+            } catch (e: Exception) {
+                trustMsg = "trust fetch failed: ${e.message}"
+            }
+        }.start()
+    }
+
+    // Fetch the trust state once on open: a 403 (this device is not an
+    // enroller) is itself the signal that hides the Trust section + Enroll.
+    LaunchedEffect(Unit) { refreshTrust() }
 
     // Follow the service status + live caps while the screen is open.
     LaunchedEffect(Unit) {
@@ -162,12 +194,17 @@ fun ConfigScreen() {
 
         // Task 1.5 — QR onboarding: authorize a new device (shows the QR) or
         // join from a new device (paste the bundle; camera scan is a TODO).
+        // v0.7.0 (Task 2.0a): the Enroll button is GATED on enrollment
+        // authority — hidden entirely when GET /trust answered 403 for this
+        // device (can_enroll=0), so a non-enroller phone never mints certs.
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            OutlinedButton(
-                enabled = ready,
-                onClick = { showEnroll = true; enrollQr = null; enrollMsg = null }
-            ) {
-                Text("Enroll new device")
+            if (canEnroll != false) {
+                OutlinedButton(
+                    enabled = ready && canEnroll != false,
+                    onClick = { showEnroll = true; enrollQr = null; enrollMsg = null }
+                ) {
+                    Text("Enroll new device")
+                }
             }
             OutlinedButton(
                 onClick = { showJoin = true; joinMsg = null }
@@ -313,18 +350,23 @@ fun ConfigScreen() {
 
         // Task 2.1 — preset shell commands on other devices (hub pushes the
         // catalog after hello; tapping sends cmd_up, result arrives as ack_up).
+        // v1.3 (Task 2.0a): DESTRUCTIVE presets (⚠) ask for the local PIN
+        // first — the typed PIN is checked against the locally stored hash and
+        // then rides inside the cmd_up payload for the hub's target-side check.
         if (presets.isNotEmpty()) {
             Spacer(Modifier.height(16.dp))
             Text("Rig commands", style = MaterialTheme.typography.titleMedium)
-            for ((name, label) in presets) {
+            for (p in presets) {
                 OutlinedButton(
                     onClick = {
-                        if (MastermindService.instance?.sendCmdUp("rig", name) != true) {
+                        if (p.destructive && ConfigStore.hasLocalPin(ctx)) {
+                            pinFor = p; pinEntry = ""; pinError = null
+                        } else if (MastermindService.instance?.sendCmdUp("rig", p.name) != true) {
                             Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
                         }
                     }
                 ) {
-                    Text(label)
+                    Text(if (p.destructive) "⚠ ${p.label}" else p.label)
                 }
             }
             upResult?.let {
@@ -333,6 +375,85 @@ fun ConfigScreen() {
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.fillMaxWidth()
                 )
+            }
+        }
+
+        // Task 2.0a — Trust section: visible ONLY for can_enroll=1 devices
+        // (GET /trust 403s for everyone else). Enrollment-authority toggles,
+        // the local device's per-target control matrix, and the local PIN.
+        val t = trust
+        if (canEnroll == true && t != null) {
+            Spacer(Modifier.height(16.dp))
+            Text("Trust", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Enrollment authority (who may mint certs)",
+                style = MaterialTheme.typography.bodySmall
+            )
+            for (d in t.devices) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                ) {
+                    Text(
+                        d.id + (if (d.hasPin) "  🔒" else ""),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = d.canEnroll,
+                        onCheckedChange = { allow ->
+                            trustMsg = null
+                            Thread {
+                                trustMsg = Trust.setEnrollFlag(ctx, d.id, allow)
+                                refreshTrust()
+                            }.start()
+                        }
+                    )
+                }
+            }
+            Text(
+                "My control matrix (denied targets for $deviceId)",
+                style = MaterialTheme.typography.bodySmall
+            )
+            for (other in t.devices.filter { it.id != deviceId }) {
+                val denied = deviceId in t.denials.mapNotNull { p ->
+                    if (p.first == deviceId) p.second else null
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                ) {
+                    Text(other.id, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = denied,
+                        onCheckedChange = { deny ->
+                            trustMsg = null
+                            Thread {
+                                trustMsg = Trust.setDeny(ctx, deviceId, other.id, deny)
+                                refreshTrust()
+                            }.start()
+                        }
+                    )
+                }
+            }
+            trustMsg?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth())
+            }
+            // Local destructive PIN: stored hashed on-device AND on the hub
+            // (gates destructive presets aimed at THIS device too).
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedButton(onClick = { showPinSet = true; pinSetEntry = "" }) {
+                    Text(if (hasLocalPin) "Change PIN" else "Set PIN")
+                }
+                if (hasLocalPin) {
+                    OutlinedButton(onClick = {
+                        Thread {
+                            trustMsg = Trust.clearPin(ctx, deviceId)
+                            ConfigStore.clearLocalPin(ctx)
+                            hasLocalPin = false
+                            refreshTrust()
+                        }.start()
+                    }) { Text("Clear PIN") }
+                }
             }
         }
 
@@ -393,5 +514,95 @@ fun ConfigScreen() {
             "Actions: ${caps.joinToString(", ")}",
             style = MaterialTheme.typography.bodySmall
         )
+
+        // Task 2.0a — PIN prompt for a destructive preset tap. The PIN is
+        // verified against the LOCAL stored hash first (wrong PIN never
+        // leaves the device); a match rides the cmd_up payload to the hub.
+        pinFor?.let { p ->
+            AlertDialog(
+                onDismissRequest = { pinFor = null },
+                title = { Text("PIN required") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("⚠ \"${p.label}\" is a destructive action.")
+                        OutlinedTextField(
+                            value = pinEntry,
+                            onValueChange = { pinEntry = it },
+                            label = { Text("PIN (4-8 digits)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        pinError?.let {
+                            Text(it, color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = pinEntry.isNotBlank(),
+                        onClick = {
+                            if (!ConfigStore.verifyLocalPin(ctx, pinEntry)) {
+                                pinError = "wrong PIN"
+                            } else {
+                                val sent = MastermindService.instance
+                                    ?.sendCmdUp("rig", p.name, pinEntry) == true
+                                pinFor = null
+                                if (!sent) {
+                                    Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    ) { Text("Run") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pinFor = null }) { Text("Cancel") }
+                }
+            )
+        }
+
+        // Task 2.0a — set/change the LOCAL destructive PIN (Trust section).
+        // Stored hashed on-device and pushed hashed to the hub for this
+        // device, so destructive presets aimed at it are gated too.
+        if (showPinSet) {
+            AlertDialog(
+                onDismissRequest = { showPinSet = false },
+                title = { Text(if (hasLocalPin) "Change PIN" else "Set PIN") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Protects destructive actions on $deviceId. 4-8 digits.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        OutlinedTextField(
+                            value = pinSetEntry,
+                            onValueChange = { pinSetEntry = it },
+                            label = { Text("PIN (4-8 digits)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = Regex("^[0-9]{4,8}$").matches(pinSetEntry),
+                        onClick = {
+                            val pin = pinSetEntry
+                            showPinSet = false
+                            Thread {
+                                ConfigStore.setLocalPin(ctx, pin)
+                                val err = Trust.setPin(ctx, deviceId, pin)
+                                trustMsg = err ?: "PIN set for $deviceId"
+                                hasLocalPin = true
+                                refreshTrust()
+                            }.start()
+                        }
+                    ) { Text("Save") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showPinSet = false }) { Text("Cancel") }
+                }
+            )
+        }
     }
 }

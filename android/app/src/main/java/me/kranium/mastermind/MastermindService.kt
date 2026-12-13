@@ -51,6 +51,10 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import rikka.shizuku.Shizuku
 
+// Task 2.0a — a preset as advertised in the v1.3 `presets` catalog frame
+// (destructive presets are PIN-gated in the UI before the cmd_up is sent).
+data class PresetInfo(val name: String, val label: String, val destructive: Boolean)
+
 // Mastermind Android client (Task 1.4b) — foreground service speaking the
 // Mastermind WS protocol v1 (docs/PROTOCOL.md), same cycle as the Rust
 // reference client (client/src/main.rs):
@@ -99,9 +103,10 @@ class MastermindService : Service() {
         @Volatile var lastError: String? = null
         @Volatile var caps: List<String> = CAPS
 
-        // v1.1 preset commands (pushed by the hub after hello; name + label
-        // only — the phone never sees raw shell) + the latest cmd_up result.
-        @Volatile var presets: List<Pair<String, String>> = emptyList()
+        // v1.1 preset commands (pushed by the hub after hello) + the latest
+        // cmd_up result. v1.3 (Task 2.0a): the catalog carries a `destructive`
+        // flag — destructive presets get a PIN prompt before the cmd_up.
+        @Volatile var presets: List<PresetInfo> = emptyList()
         @Volatile var lastUpResult: String? = null
         @Volatile var instance: MastermindService? = null
 
@@ -249,13 +254,15 @@ class MastermindService : Service() {
                         }
                     }
                     "presets" -> {
-                        // v1.1: catalog push after hello — { name, label } pairs.
+                        // v1.1: catalog push after hello; v1.3 adds `destructive`.
                         val arr = frame.optJSONArray("presets") ?: JSONArray()
-                        val list = ArrayList<Pair<String, String>>(arr.length())
+                        val list = ArrayList<PresetInfo>(arr.length())
                         for (i in 0 until arr.length()) {
                             val o = arr.getJSONObject(i)
                             val n = o.optString("name")
-                            if (n.isNotEmpty()) list.add(n to o.optString("label"))
+                            if (n.isNotEmpty()) {
+                                list.add(PresetInfo(n, o.optString("label"), o.optBoolean("destructive")))
+                            }
                         }
                         presets = list
                     }
@@ -299,19 +306,21 @@ class MastermindService : Service() {
     }
 
     // v1.1: fire a preset command at another device over the live socket.
+    // v1.3 (Task 2.0a): `pin` rides inside the cmd_up payload for DESTRUCTIVE
+    // presets — the hub verifies it against the TARGET device's stored hash
+    // before dispatch; the target never sees the PIN, and it is never logged.
     // Returns false (no toast spam) when there is no session — the UI can
     // show the "not connected" state itself via status.
-    fun sendCmdUp(target: String, preset: String): Boolean {
+    fun sendCmdUp(target: String, preset: String, pin: String? = null): Boolean {
         val ws = activeWs ?: return false
         return try {
-            ws.send(
-                JSONObject()
-                    .put("type", "cmd_up")
-                    .put("id", randomId())
-                    .put("target", target)
-                    .put("preset", preset)
-                    .toString()
-            )
+            val frame = JSONObject()
+                .put("type", "cmd_up")
+                .put("id", randomId())
+                .put("target", target)
+                .put("preset", preset)
+            if (!pin.isNullOrBlank()) frame.put("pin", pin)
+            ws.send(frame.toString())
             true
         } catch (_: Exception) {
             false
