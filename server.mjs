@@ -896,14 +896,35 @@ app.delete('/trust/pin', { preHandler: [deviceAuth, requireEnroller] }, async (r
   return { ok: true, device, has_pin: false };
 });
 
+// Live device state rides on the REST snapshot: devState (in-memory, WS
+// heartbeat-fed) holds battery/charging/screen which are NOT in the devices
+// table. The Fleet card on every client UI renders this same endpoint.
+const liveState = id => devState.get(id) ?? null;
+
 app.get('/devices', { preHandler: deviceAuth }, async () =>
   db.prepare('SELECT * FROM devices').all()
-    .map(d => ({ ...d, capabilities: d.capabilities ? JSON.parse(d.capabilities) : null })));
+    .map(d => ({ ...d, capabilities: d.capabilities ? JSON.parse(d.capabilities) : null }))
+    .map(d => {
+      const s = liveState(d.id);
+      return {
+        ...d,
+        battery: s?.battery ?? null,
+        charging: s?.charging ?? null,
+        screen: s?.screen ?? null,
+      };
+    }));
 
 app.get('/devices/:id', { preHandler: deviceAuth }, async (req, reply) => {
   const d = db.prepare('SELECT * FROM devices WHERE id = ?').get(req.params.id);
   if (!d) return reply.code(404).send({ error: 'unknown device' });
-  return { ...d, capabilities: d.capabilities ? JSON.parse(d.capabilities) : null };
+  const s = liveState(d.id);
+  return {
+    ...d,
+    capabilities: d.capabilities ? JSON.parse(d.capabilities) : null,
+    battery: s?.battery ?? null,
+    charging: s?.charging ?? null,
+    screen: s?.screen ?? null,
+  };
 });
 
 // Command dispatch: POST /cmd/:device/:action, body = command payload (JSON object).

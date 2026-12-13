@@ -117,4 +117,19 @@ object Trust {
     } catch (e: Exception) {
         e.message
     }
+
+    /**
+     * GET /devices → JSONArray of the fleet snapshot (includes the live
+     * battery/charging/screen fields the hub overlays from WS heartbeats).
+     * The Fleet card on the config screen renders this same endpoint every
+     * client UI shares — no new protocol frames, just the existing REST path.
+     */
+    fun devices(ctx: Context): JSONArray? {
+        val cfg = ConfigStore.load(ctx)
+        return try {
+            JSONArray(call(ctx, Request.Builder().url(cfg.httpBase() + "/devices").get().build()))
+        } catch (_: Exception) {
+            null // fleet card is best-effort; keeps the last successful data
+        }
+    }
 }

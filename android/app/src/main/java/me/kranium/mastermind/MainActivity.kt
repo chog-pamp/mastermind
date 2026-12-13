@@ -36,10 +36,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import org.json.JSONObject
 
 // Mastermind Android client — config screen (Task 1.4b).
 // Hub URL + device id, persisted via ConfigStore (SharedPreferences); the
@@ -104,6 +106,21 @@ fun ConfigScreen() {
     // Local PIN set/clear dialog (Trust section).
     var showPinSet by remember { mutableStateOf(false) }
     var pinSetEntry by remember { mutableStateOf("") }
+    // Task 1.4c-preview — Fleet card: the shared /devices snapshot (live
+    // online flag + heartbeat battery/charging + wg_reachable) rendered on
+    // THIS interface; desktop/other UIs render the same endpoint.
+    var fleet by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+
+    fun refreshFleet() {
+        Thread {
+            val arr = Trust.devices(ctx) ?: return@Thread
+            val rows = ArrayList<JSONObject>()
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { if (it.optString("id").isNotEmpty()) rows.add(it) }
+            }
+            fleet = rows
+        }.start()
+    }
 
     fun refreshTrust() {
         Thread {
@@ -121,14 +138,19 @@ fun ConfigScreen() {
     // enroller) is itself the signal that hides the Trust section + Enroll.
     LaunchedEffect(Unit) { refreshTrust() }
 
-    // Follow the service status + live caps while the screen is open.
+    // Follow the service status + live caps while the screen is open; every
+    // ~15s also refresh the Fleet card's /devices snapshot (cheap: one REST
+    // GET, no new protocol frames).
     LaunchedEffect(Unit) {
+        var tick = 0
         while (true) {
             status = MastermindService.status
             caps = MastermindService.caps
             presets = MastermindService.presets
             upResult = MastermindService.lastUpResult
             fleetClip = MastermindService.latestClip
+            if (tick % 15 == 0) refreshFleet()
+            tick++
             delay(1000)
         }
     }
@@ -453,6 +475,43 @@ fun ConfigScreen() {
                             refreshTrust()
                         }.start()
                     }) { Text("Clear PIN") }
+                }
+            }
+        }
+
+        // Task 2.0a-adjacent — Fleet card: EVERY device with live status from
+        // the shared /devices snapshot (hub overlays heartbeat battery/charging
+        // + last-seen state). Compact: id + dot + battery, taps do nothing.
+        if (fleet.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            Text("Fleet", style = MaterialTheme.typography.titleMedium)
+            for (d in fleet) {
+                val online = d.optInt("online") == 1
+                val batt = d.optInt("battery", -1)
+                val charging = d.optBoolean("charging", false)
+                val wg = if (d.has("wg_reachable") && !d.isNull("wg_reachable"))
+                    d.optInt("wg_reachable") else null
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                ) {
+                    Text(
+                        "●",
+                        color = if (online) Color(0xFF2E7D32) else Color(0xFF9E9E9E)
+                    )
+                    Text(d.optString("id"), modifier = Modifier.weight(1f))
+                    if (wg != null) {
+                        Text(
+                            "wg ${if (wg == 1) "●" else "✕"}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (batt in 0..100) {
+                        Text(
+                            "${if (charging) "⚡" else "🔋"}$batt%",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
         }
