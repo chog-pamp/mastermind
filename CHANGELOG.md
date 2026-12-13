@@ -307,3 +307,7 @@ Shipped: automatic BIDIRECTIONAL clipboard sync across the fleet, echo-loop-proo
 - **UI**: "Clipboard auto-sync" toggle row in the Clipboard card (persisted in ConfigStore, default OFF), live accessibility-state line, hint + "Open accessibility settings" deep-link button when the service is off, toast on first enable attempt.
 - **Insets fix**: `WindowInsets.safeDrawing` padding applied at the root Surface — content no longer draws under the status bar (the clipped "Enrollment authority" header) or the nav/gesture bars.
 - **Live tests (rig daemon, DISPLAY=:60)**: (a) `xclip -selection clipboard` write → new `clip_history` row from rig within ~2 s; (b) same text again → NO new row (echo guard); (c) new text → new row; (d) inbound clip from samsung → rig applied it and did NOT push it back (inbound-apply guard); phone-side flow is manual (accessibility enable — steps above); (e) hub regression: `test/ws-mtls.mjs` hello_ok for pixel AND rig, `GET /health` → `{"ok":true}` through mTLS.
+
+## Task 2.2b — inbound clips auto-apply via accessibility context (v0.10.1)
+
+leo: "also auto push clipboard" — inbound fleet clips (desktop → phone) were written to the system clipboard from the background service context, which Android 13+ can silently drop. Fix: when the user's Clipboard auto-sync is enabled, the write is routed through the ClipboardMonitor (accessibility service) context — the same exemption that allows background READS covers WRITES from that process. Fallback to the plain service context when the monitor is off. versionCode 13.

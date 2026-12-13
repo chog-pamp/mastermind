@@ -41,6 +41,12 @@ class ClipboardMonitor : AccessibilityService() {
     companion object {
         const val POLL_MS = 2_000L
 
+        // v0.10.1: the running service instance — clipboard WRITES issued
+        // from this context are exempt from the Android 13+ background-write
+        // restriction (same exemption that lets us READ without focus).
+        // MastermindService routes inbound fleet clips through here.
+        @Volatile var instance: ClipboardMonitor? = null
+
         /** Is THIS app's accessibility service enabled by the user? */
         fun isEnabled(ctx: Context): Boolean = try {
             val am = ctx.getSystemService(Context.ACCESSIBILITY_SERVICE)
@@ -68,12 +74,14 @@ class ClipboardMonitor : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         baselineSet = false // fresh service session → re-baseline
         handler.postDelayed(poll, POLL_MS)
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(poll)
+        instance = null
         super.onDestroy()
     }
 

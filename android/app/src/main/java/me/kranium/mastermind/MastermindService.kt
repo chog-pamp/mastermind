@@ -394,15 +394,24 @@ class MastermindService : Service() {
 
     // Task 2.2 — write inbound fleet text to the system clipboard so Android
     // apps see it natively. Must run on the main thread (ClipboardManager).
+    // Task 2.2 (v0.10.1): the service context is background-restricted on
+    // Android 13+ — clipboard WRITES can be silently dropped. The
+    // accessibility service (when the user enabled auto-sync) is exempt:
+    // route the write through its context. Both paths are attempted; never
+    // crash, the UI's Copy button stays the last-resort path.
     private fun writeSystemClipboard(text: String) {
-        mainHandler.post {
+        val write = { ctx: Context ->
             try {
-                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cb.setPrimaryClip(ClipData.newPlainText("mastermind", text))
+                true
             } catch (_: Exception) {
-                // Android 10+ background-write restriction or no focus — the
-                // UI's Copy button stays the reliable path; never crash.
+                false
             }
+        }
+        mainHandler.post {
+            val viaMonitor = ClipboardMonitor.instance?.let { write(it) } == true
+            if (!viaMonitor) write(this)
         }
     }
 
