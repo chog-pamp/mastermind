@@ -4,8 +4,7 @@
     {
       "name": "status",
       "label": "Status (uptime, mem, disk)",
-      "command": "uptime && free -h | head -2 && df -h / | tail -1",
-      "destructive": true
+      "command": "uptime && free -h | head -2 && df -h / | tail -1"
     },
     {
       "name": "pm2",
