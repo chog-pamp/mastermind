@@ -47,3 +47,28 @@ New frames, fully backward compatible (old clients ignore them):
 
 Still frozen for v1 clients: hello/hb/ack/cmd semantics unchanged. The Rust
 client needs no changes (it only receives `cmd` and sends `ack`).
+
+## v1.2 (additive — global clipboard sync, Task 1.8)
+
+New frame type, fully backward compatible (unknown types are ignored by old
+clients — verified on both):
+
+- device → hub:
+  `clip { type, id, text }` — THIS device pushes its clipboard to the fleet.
+  `text` is a string of 1..65536 chars; anything else (missing, non-string,
+  empty, or over the 64 KB cap) gets `error { code: 'bad_clip' }` — the
+  connection stays up. `id` is optional (hub generates a UUID if absent).
+  The hub stores the clip in `clip_history` (last 50 kept) and fans the frame
+  out to every OTHER connected device right away — the sender never receives
+  its own clip back.
+- hub → device (fan-out AND reconnect catch-up):
+  `clip { type, id, from, text }` — `from` is the pushing device's id.
+  Sent immediately to all other online devices on push, and ONCE after
+  `hello_ok` + `presets` on every (re)connect with the LATEST known clip
+  (if any), so a reconnecting device catches up instantly. Frame order stays
+  the hard rule: hello_ok first, presets second, clip third.
+
+Desktop clipboard write on the rig is via `wl-copy` (Wayland) with `xclip`
+(X11) fallback, discovered at daemon startup; with no desktop session the
+daemon logs a warning and drops inbound clips. The rig's clipboard can be
+PULLED from the phone via the `clip-read` preset (existing cmd_up path).

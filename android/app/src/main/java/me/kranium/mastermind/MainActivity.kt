@@ -1,5 +1,8 @@
 package me.kranium.mastermind
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.Manifest
 import android.content.Intent
 import android.os.Build
@@ -70,6 +73,7 @@ fun ConfigScreen() {
     var update by remember { mutableStateOf<UpdateChecker.UpdateInfo?>(null) }
     var presets by remember { mutableStateOf(MastermindService.presets) }
     var upResult by remember { mutableStateOf(MastermindService.lastUpResult) }
+    var fleetClip by remember { mutableStateOf(MastermindService.latestClip) }
 
     // Task 1.5 — QR onboarding state. Enroll (this device authorizes a NEW
     // device and shows the QR); Join (this device is NEW and pastes the
@@ -92,6 +96,7 @@ fun ConfigScreen() {
             caps = MastermindService.caps
             presets = MastermindService.presets
             upResult = MastermindService.lastUpResult
+            fleetClip = MastermindService.latestClip
             delay(1000)
         }
     }
@@ -329,6 +334,57 @@ fun ConfigScreen() {
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+        }
+
+        // Task 1.8 — global clipboard sync (protocol v1.2). Read-side: the
+        // latest clip pushed by any OTHER fleet device (or the reconnect
+        // catch-up). Push-side: reads THIS app's clipboard — the app is
+        // foregrounded when the button is tapped, so the Android 10+
+        // focused-window limit does not apply to the read.
+        Spacer(Modifier.height(16.dp))
+        Text("Fleet clipboard", style = MaterialTheme.typography.titleMedium)
+        val connected = status.startsWith("online")
+        val clip = fleetClip
+        if (clip != null) {
+            Text(
+                "from ${clip.from}:",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Text(
+                clip.text.take(500),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedButton(
+                onClick = {
+                    val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("mastermind", clip.text))
+                    Toast.makeText(ctx, "copied ${clip.text.length} chars", Toast.LENGTH_SHORT).show()
+                }
+            ) {
+                Text("Copy to my clipboard")
+            }
+        } else {
+            Text(
+                "No fleet clipboard yet — push one from any device.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        OutlinedButton(
+            enabled = connected,
+            onClick = {
+                val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val text = cb.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                if (text.isEmpty()) {
+                    Toast.makeText(ctx, "my clipboard is empty", Toast.LENGTH_SHORT).show()
+                } else if (MastermindService.instance?.sendClip(text) == true) {
+                    Toast.makeText(ctx, "pushed ${text.length} chars to the fleet", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
+                }
+            }
+        ) {
+            Text("Push my clipboard to the fleet")
         }
 
         Spacer(Modifier.height(16.dp))

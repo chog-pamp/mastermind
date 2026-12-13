@@ -104,7 +104,16 @@ class MastermindService : Service() {
         @Volatile var presets: List<Pair<String, String>> = emptyList()
         @Volatile var lastUpResult: String? = null
         @Volatile var instance: MastermindService? = null
+
+        // v1.2 global clipboard: latest fleet clip (fan-out or catch-up) and
+        // the id of OUR last push, so the echo of our own clip (reconnect
+        // catch-up replays it) doesn't toast as if it came from someone else.
+        @Volatile var latestClip: FleetClip? = null
+        @Volatile var ownLastClipId: String? = null
     }
+
+    // Immutable snapshot of the most recent fleet clipboard entry.
+    data class FleetClip(val id: String, val from: String, val text: String)
 
     private lateinit var cache: CacheDb
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -258,6 +267,22 @@ class MastermindService : Service() {
                         lastUpResult = text
                         toast(text)
                     }
+                    "clip" -> {
+                        // v1.2: a fleet device pushed its clipboard (fan-out) or
+                        // this is the reconnect catch-up of the latest clip.
+                        val id = frame.optString("id")
+                        val from = frame.optString("from")
+                        val text = frame.optString("text")
+                        if (text.isNotEmpty()) {
+                            latestClip = FleetClip(id, from, text)
+                            // Our own push coming back (catch-up) is not news.
+                            if (id.isNotEmpty() && id == ownLastClipId) {
+                                ownLastClipId = null
+                            } else {
+                                toast("Clipboard from $from")
+                            }
+                        }
+                    }
                     // hello_ok (late duplicate), hb_ok (reserved), error → ignore
                 }
             }
@@ -289,6 +314,29 @@ class MastermindService : Service() {
             )
             true
         } catch (_: Exception) {
+            false
+        }
+    }
+
+    // v1.2: push THIS device's clipboard text to the fleet over the live
+    // socket. Records the frame id so the reconnect catch-up echo of our own
+    // clip can be recognized (and not toasted) by the inbound handler.
+    fun sendClip(text: String): Boolean {
+        if (text.isEmpty()) return false
+        val ws = activeWs ?: return false
+        val id = randomId()
+        return try {
+            ownLastClipId = id
+            ws.send(
+                JSONObject()
+                    .put("type", "clip")
+                    .put("id", id)
+                    .put("text", text)
+                    .toString()
+            )
+            true
+        } catch (_: Exception) {
+            ownLastClipId = null
             false
         }
     }

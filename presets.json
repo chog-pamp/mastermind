@@ -15,6 +15,11 @@
       "name": "docker",
       "label": "docker containers",
       "command": "bash -lc 'docker ps --format \"table {{.Names}}\\t{{.Status}}\"'"
+    },
+    {
+      "name": "clip-read",
+      "label": "Read rig clipboard",
+      "command": "wl-paste 2>/dev/null || xclip -selection clipboard -o 2>/dev/null || echo '<empty>'"
     }
   ]
 }

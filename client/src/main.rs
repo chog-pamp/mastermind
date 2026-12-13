@@ -16,6 +16,7 @@
 // failure never tears down the connection.
 
 mod cache;
+mod clip;
 mod config;
 
 use cache::Cache;
@@ -34,6 +35,10 @@ const MAX_RESULT_BYTES: usize = 4 * 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_MIN: u64 = 1;
 const BACKOFF_MAX: u64 = 60;
+
+// "clipboard write unavailable" is logged ONCE per process — every clip
+// afterwards just logs the per-write failure line.
+static CLIP_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // --- TLS (Task 1.7: per-device mTLS client certs) ---------------------------
 // The client cert CN is the device identity at the hub (Caddy verifies it
@@ -161,11 +166,16 @@ async fn execute(tx: Tx, cache: Arc<Cache>, shell: &str, deadline: Duration,
 
 // <shell> -c <script>, execution deadline well under the 30 s ack SLA.
 async fn shell_exec(shell: &str, script: &str, deadline: Duration) -> (bool, Value) {
-    let run = tokio::process::Command::new(shell)
-        .arg("-c")
-        .arg(script)
-        .stdin(std::process::Stdio::null())
-        .output();
+    let mut run = tokio::process::Command::new(shell);
+    run.arg("-c").arg(script).stdin(std::process::Stdio::null());
+    // Task 1.8: give shell presets (e.g. the hub's clip-read preset, which
+    // runs wl-paste/xclip) access to the desktop display if there is one.
+    for (k, val) in clip::display_env() {
+        if std::env::var_os(&k).is_none() {
+            run.env(k, val);
+        }
+    }
+    let run = run.output();
     match tokio::time::timeout(deadline, run).await {
         Err(_) => (false, json!({ "error": format!("execution exceeded {deadline:?}") })),
         Ok(Err(e)) => (false, json!({ "error": format!("spawn failed: {e}") })),
@@ -338,6 +348,28 @@ async fn run_session(cfg: &Config, cache: &Arc<Cache>) -> Result<(), bool> {
                     }
                     Some("hello_ok") => {} // late duplicate hello_ok; ignore
                     Some("error") => eprintln!("[client] hub error frame: {v}"),
+                    Some("clip") => {
+                        // v1.2: a fleet device pushed its clipboard — write it
+                        // to the desktop clipboard (wl-copy → xclip fallback).
+                        let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("?").to_string();
+                        let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        eprintln!("[client] clip received from {from} ({} chars)", text.len());
+                        tokio::spawn(async move {
+                            match clip::write(&text).await {
+                                Ok(prog) => eprintln!("[client] clip from {from} → clipboard via {prog}"),
+                                Err(e) => {
+                                    if !CLIP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                        eprintln!(
+                                            "[client] WARNING: clipboard write unavailable ({e}) — \
+                                             inbound clips are logged but NOT written"
+                                        );
+                                    } else {
+                                        eprintln!("[client] clip write failed: {e}");
+                                    }
+                                }
+                            }
+                        });
+                    }
                     Some(other) => eprintln!("[client] unknown frame type: {other}"),
                     None => eprintln!("[client] frame without type: {v}"),
                 }
@@ -436,6 +468,8 @@ async fn main() {
         "[client] start — hub {} device {} (cache: {})",
         cfg.hub_url, cfg.device_id, cfg.cache_path
     );
+    // Task 1.8: which desktop clipboard backend is active right now.
+    eprintln!("[client] clip backend: {}", clip::describe());
 
     let mut backoff = BACKOFF_MIN; // exponential 1→60 s; reset after a real session
     loop {

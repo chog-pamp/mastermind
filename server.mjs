@@ -86,6 +86,10 @@ db.exec(readFileSync(join(ROOT, 'migrations', '004-add-rig.sql'), 'utf8'));
 // Task 1.5: single-use enrollment records (see migrations/005).
 db.exec(readFileSync(join(ROOT, 'migrations', '005-enrollments.sql'), 'utf8'));
 
+// Task 1.8: global clipboard history (see migrations/006). Last 50 rows are
+// kept — the prune runs on every insert, so the table never grows unbounded.
+db.exec(readFileSync(join(ROOT, 'migrations', '006-clip.sql'), 'utf8'));
+
 // Crash recovery: in-memory liveness is lost on restart — nothing is online.
 db.prepare('UPDATE devices SET online = 0').run();
 
@@ -286,10 +290,23 @@ function onConnection(ws, cnDevice) {
       // clients that read strictly one frame are unaffected by later frames.
       sendFrame(ws, { type: 'hello_ok', heartbeat_interval: HEARTBEAT_INTERVAL });
       const { presets = [] } = loadPresets();
-      return sendFrame(ws, {
+      sendFrame(ws, {
         type: 'presets',
         presets: presets.map(p => ({ name: p.name, label: p.label })),
       });
+      // v1.2 catch-up: after hello_ok + presets (frame-order HARD RULE), the
+      // newest known clip follows so a reconnecting device is current at once.
+      // Old clients ignore unknown frame types (Android `when` has no default
+      // crash; the Rust client logs "unknown frame type").
+      const latestClip = db.prepare(
+        'SELECT id, from_device, text FROM clip_history ORDER BY created_at DESC, rowid DESC LIMIT 1'
+      ).get();
+      if (latestClip) {
+        return sendFrame(ws, {
+          type: 'clip', id: latestClip.id, from: latestClip.from_device, text: latestClip.text,
+        });
+      }
+      return;
     }
 
     switch (msg.type) {
@@ -343,6 +360,26 @@ function onConnection(ws, cnDevice) {
           .catch(e => sendFrame(ws, {
             type: 'ack_up', id: upId, ok: false, result: { error: e.message },
           }));
+        return;
+      }
+      case 'clip': {
+        // v1.2 (additive, device → hub): THIS device pushes its clipboard to
+        // the fleet. Cap 64 KB — oversized text gets an error frame, no crash.
+        const text = msg.text;
+        if (typeof text !== 'string' || text.length < 1 || text.length > 65536) {
+          return sendError(ws, 'bad_clip', 'clip requires text:string of 1..65536 chars');
+        }
+        const clipId = (typeof msg.id === 'string' && msg.id.length > 0) ? msg.id : randomUUID();
+        db.prepare('INSERT INTO clip_history (id, from_device, text, created_at) VALUES (?, ?, ?, ?)')
+          .run(clipId, deviceId, text, nowIso());
+        db.prepare(`DELETE FROM clip_history WHERE rowid NOT IN (
+          SELECT rowid FROM clip_history ORDER BY created_at DESC, rowid DESC LIMIT 50)`).run();
+        app.log.info({ from: deviceId, len: text.length }, 'clip received — fanning out');
+        const clipFrame = { type: 'clip', id: clipId, from: deviceId, text };
+        for (const [dev, sws] of sockets) {
+          if (dev === deviceId) continue; // sender never gets its own clip back
+          sendFrame(sws, clipFrame);      // sendFrame guards readyState
+        }
         return;
       }
       case 'hb_ok': // reserved: server → client heartbeat ack, ignore from clients
