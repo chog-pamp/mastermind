@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,11 +36,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -299,7 +303,14 @@ class MainActivity : ComponentActivity() {
         } else null
         setContent {
             MastermindTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
+                // Task 2.2 insets fix: safeDrawing padding at the root so
+                // content no longer draws under the status bar (the clipped
+                // "Enrollment authority" header) or the gesture/nav bars.
+                Surface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                ) {
                     ConfigScreen(incomingUri = incoming)
                 }
             }
@@ -318,6 +329,11 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var presets by remember { mutableStateOf(MastermindService.presets) }
     var upResult by remember { mutableStateOf(MastermindService.lastUpResult) }
     var fleetClip by remember { mutableStateOf(MastermindService.latestClip) }
+
+    // Task 2.2 — Clipboard auto-sync: the toggle lives in ConfigStore; the
+    // accessibility-service enable state is polled live alongside status.
+    var autoSync by remember { mutableStateOf(ConfigStore.clipboardAutoSync(ctx)) }
+    var a11yOn by remember { mutableStateOf(ClipboardMonitor.isEnabled(ctx)) }
 
     // Task 1.5 — QR onboarding state. Enroll (this device authorizes a NEW
     // device and shows the QR); Join (this device is NEW and pastes the
@@ -479,6 +495,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
             presets = MastermindService.presets
             upResult = MastermindService.lastUpResult
             fleetClip = MastermindService.latestClip
+            a11yOn = ClipboardMonitor.isEnabled(ctx)
             if (tick % 15 == 0) refreshFleet()
             tick++
             delay(1000)
@@ -720,6 +737,66 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                             }
                         ) {
                             Text("Push clipboard")
+                        }
+                        // Task 2.2 — Clipboard auto-sync: opt-in toggle driving
+                        // the ClipboardMonitor accessibility service (2 s poll
+                        // → push only while the WS is online). The manual Push
+                        // button above stays unconditional.
+                        HorizontalDivider(
+                            thickness = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Clipboard auto-sync",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    if (a11yOn) "accessibility service: enabled"
+                                    else "accessibility service: not enabled",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = autoSync,
+                                onCheckedChange = { on ->
+                                    ConfigStore.setClipboardAutoSync(ctx, on)
+                                    autoSync = on
+                                    if (on && !ClipboardMonitor.isEnabled(ctx)) {
+                                        Toast.makeText(
+                                            ctx,
+                                            "Enable Mastermind in Accessibility",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                            )
+                        }
+                        if (autoSync && !a11yOn) {
+                            Text(
+                                "Background clipboard reading needs the accessibility service — enable Mastermind in Settings → Accessibility.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                onClick = {
+                                    try {
+                                        ctx.startActivity(
+                                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    } catch (_: Exception) {
+                                        Toast.makeText(ctx, "no accessibility settings screen", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            ) { Text("Open accessibility settings") }
                         }
                     }
                 }

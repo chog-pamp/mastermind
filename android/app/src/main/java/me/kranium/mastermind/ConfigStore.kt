@@ -61,6 +61,20 @@ object ConfigStore {
             .apply()
     }
 
+    // --- Task 2.2 clipboard auto-sync toggle --------------------------------
+    // Persisted preference for the ClipboardMonitor poll. Default OFF — the
+    // user opts in (the accessibility-service enable is a separate manual
+    // grant anyway, so an accidental push of a never-consented clipboard
+    // cannot happen out of the box).
+    private const val KEY_CLIP_SYNC = "clipboard_auto_sync"
+
+    fun clipboardAutoSync(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_CLIP_SYNC, false)
+
+    fun setClipboardAutoSync(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_CLIP_SYNC, on).apply()
+    }
+
     // --- Task 2.0a local destructive PIN -----------------------------------
 
     private fun prefs(ctx: Context) =

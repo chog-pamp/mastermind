@@ -134,3 +134,42 @@ WS changes (additive, old clients unaffected):
 - `share_evt { share, from, path, op }` — hub fan-out to every OTHER online
   device after a share file put/delete. Informational; clients that don't
   know the frame just log/ignore it.
+
+## v1.5 — Task 2.2: automatic bidirectional clipboard sync (client-side only)
+
+NO protocol frames change and the hub needs NO changes. This version defines
+the CLIENT-side echo-loop guard that makes automatic clipboard push safe on
+every device (Android ClipboardMonitor accessibility service, Rust rig poll
+job):
+
+- Every device keeps two sha-256 values (hex, 16-char prefix — MUST be
+  computed identically everywhere: sha-256 over the UTF-8 bytes of the text):
+  - `lastClipHash`: hash of the last clip RECEIVED/APPLIED from the fleet.
+    Updated in the inbound `clip` handler — fan-out AND reconnect catch-up
+    alike, so a reconnecting device never re-pushes what it just caught up.
+  - `lastSentHash`: hash of the last clip PUSHED by this device. Updated on
+    every outgoing `clip` (auto AND manual).
+- Rule: a device auto-pushes its local clipboard ONLY when
+  `hash(local clipboard) != lastClipHash AND != lastSentHash`.
+  This kills both echo directions:
+  - phone-push → rig-apply → rig reads back its own clipboard == the content
+    it just applied → `== lastClipHash` → rig stays silent;
+  - desktop-copy → phone-apply → phone monitor reads back what it just
+    applied → silent. No ping-pong.
+- Baseline rule (restart safety): the FIRST clipboard read of a fresh poll
+  loop (Rust session start, Android service connect) only sets
+  `lastSentHash = hash(current clipboard)` and never pushes — a daemon/app
+  restart must not re-push whatever was already on the clipboard.
+- Poll cadence: 2 s on both clients; the Rust job skips silently when no
+  clipboard backend/display exists; the Android monitor polls only while the
+  WS session is online (`status` starts with "online") and the user's
+  auto-sync toggle is on (the manual Push button stays unconditional).
+- Inbound apply: a device receiving a clip writes it to its system clipboard
+  (Android `setPrimaryClip` — note Android 10+ may drop background writes
+  without input focus; the rig's `wl-copy`/`xclip` path is unconditioned)
+  BEFORE the poll reads it back, and the hash is recorded first, so the
+  applied content and its hash are consistent.
+
+Setup note (Android): the ClipboardMonitor needs the one-time manual grant
+Settings → Accessibility → Mastermind → On ("Mastermind clipboard sync");
+the Clipboard card shows the live enable state and a deep-link button.

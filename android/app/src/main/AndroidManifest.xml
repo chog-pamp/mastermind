@@ -41,6 +41,23 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Task 2.2 — ClipboardMonitor: the only sanctioned way to READ the
+             system clipboard in the background on Android 10+. Minimal config
+             (no window content); the 2 s clipboard poll runs only while the
+             WS session is online and the auto-sync toggle is on. -->
+        <service
+            android:name=".ClipboardMonitor"
+            android:exported="false"
+            android:label="Mastermind clipboard sync"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/clipboard_service" />
+        </service>
+
         <!-- Self-updater: shares the downloaded APK with the system installer. -->
         <provider
             android:name="androidx.core.content.FileProvider"

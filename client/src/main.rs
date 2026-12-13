@@ -311,8 +311,44 @@ async fn run_session(cfg: &Config, cache: &Arc<Cache>) -> Result<(), bool> {
     let mut hb = tokio::time::interval(Duration::from_secs(hb_secs));
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // Task 2.2 — automatic clipboard PUSH (echo-loop guard, PROTOCOL.md v1.5).
+    // Every 2 s: read the desktop clipboard, sha-256 it, and push a `clip`
+    // frame only when the hash differs from BOTH last_clip_hash (the last
+    // clip this daemon APPLIED from the fleet) and last_sent_hash (the last
+    // clip this daemon PUSHED). That kills both echo directions:
+    //   phone-push → rig-apply → rig sees its own clipboard == applied → silent
+    //   rig-copy   → phone-apply → phone stays silent
+    // The FIRST tick only sets the baseline (last_sent_hash = current
+    // clipboard) without pushing — a daemon restart must not re-push the
+    // content that was already on the clipboard before the restart.
+    let mut last_clip_hash = String::new(); // last clip RECEIVED/APPLIED
+    let mut last_sent_hash = String::new(); // last clip PUSHED by us
+    let mut clip_baseline = true;
+    let mut clip_poll = tokio::time::interval(Duration::from_secs(2));
+    clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = clip_poll.tick() => {
+                // No backend / empty clipboard → silently skip.
+                let Some(text) = clip::read().await else { continue; };
+                let h = clip::clip_hash(&text);
+                if clip_baseline {
+                    clip_baseline = false;
+                    eprintln!(
+                        "[client] clip sync baseline set ({} chars, {})",
+                        text.len(),
+                        &h[..8.min(h.len())]
+                    );
+                    last_sent_hash = h;
+                    continue;
+                }
+                if h != last_clip_hash && h != last_sent_hash {
+                    eprintln!("[client] local clipboard changed → pushing ({} chars)", text.len());
+                    send_json(&tx, &json!({ "type": "clip", "text": text })).await;
+                    last_sent_hash = h;
+                }
+            }
             _ = hb.tick() => {
                 send_json(&tx, &json!({
                     "type": "hb", "battery": 100, "charging": true, "screen": false
@@ -352,9 +388,17 @@ async fn run_session(cfg: &Config, cache: &Arc<Cache>) -> Result<(), bool> {
                     Some("clip") => {
                         // v1.2: a fleet device pushed its clipboard — write it
                         // to the desktop clipboard (wl-copy → xclip fallback).
+                        // Task 2.2 (echo-loop guard): record the hash BEFORE
+                        // the write so the poll job, which reads back the
+                        // clipboard we just applied, stays silent. Catch-up
+                        // clips on (re)connect ride the same handler, so a
+                        // reconnecting rig never re-pushes what it caught up.
                         let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("?").to_string();
                         let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
                         eprintln!("[client] clip received from {from} ({} chars)", text.len());
+                        if !text.is_empty() {
+                            last_clip_hash = clip::clip_hash(&text);
+                        }
                         tokio::spawn(async move {
                             match clip::write(&text).await {
                                 Ok(prog) => eprintln!("[client] clip from {from} → clipboard via {prog}"),

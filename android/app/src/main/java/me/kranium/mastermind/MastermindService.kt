@@ -115,6 +115,24 @@ class MastermindService : Service() {
         // catch-up replays it) doesn't toast as if it came from someone else.
         @Volatile var latestClip: FleetClip? = null
         @Volatile var ownLastClipId: String? = null
+
+        // Task 2.2 (v1.5 echo-loop guard): sha-256 16-hex prefixes of the last
+        // clip RECEIVED/APPLIED from the fleet and the last clip PUSHED by us.
+        // A device only auto-pushes when hash(local) differs from BOTH, so
+        // phone-push → rig-apply → rig stays silent, and desktop-copy →
+        // phone-apply → the phone's monitor stays silent. The catch-up clip on
+        // reconnect rides the same inbound handler, so a reconnecting phone
+        // never re-pushes what it just caught up. The ClipboardMonitor
+        // accessibility service reads these.
+        @Volatile var lastClipHash: String? = null
+        @Volatile var lastSentHash: String? = null
+
+        // sha-256, hex, first 16 chars — must stay IDENTICAL to the Rust
+        // clip::clip_hash (both compare full 16-char prefixes).
+        fun clipHash(text: String): String {
+            val d = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            return d.take(8).joinToString("") { "%02x".format(it) }
+        }
     }
 
     // Immutable snapshot of the most recent fleet clipboard entry.
@@ -277,11 +295,23 @@ class MastermindService : Service() {
                     "clip" -> {
                         // v1.2: a fleet device pushed its clipboard (fan-out) or
                         // this is the reconnect catch-up of the latest clip.
+                        // Task 2.2 (v1.5 echo-loop guard + auto-apply):
+                        //  - the hash of EVERY inbound clip (catch-up included)
+                        //    is recorded as lastClipHash, so a reconnecting
+                        //    phone never re-pushes what it just caught up, and
+                        //  - the text is ALWAYS written to the system clipboard
+                        //    (setPrimaryClip), so the desktop content is
+                        //    natively available in Android apps. Toast stays.
+                        //    Android 10+ may silently drop a write from a
+                        //    background service without input focus — the
+                        //    in-app Copy button remains the reliable path.
                         val id = frame.optString("id")
                         val from = frame.optString("from")
                         val text = frame.optString("text")
                         if (text.isNotEmpty()) {
                             latestClip = FleetClip(id, from, text)
+                            lastClipHash = clipHash(text)
+                            writeSystemClipboard(text)
                             // Our own push coming back (catch-up) is not news.
                             if (id.isNotEmpty() && id == ownLastClipId) {
                                 ownLastClipId = null
@@ -339,12 +369,15 @@ class MastermindService : Service() {
     // v1.2: push THIS device's clipboard text to the fleet over the live
     // socket. Records the frame id so the reconnect catch-up echo of our own
     // clip can be recognized (and not toasted) by the inbound handler.
+    // Task 2.2: also records the content hash (lastSentHash) so the
+    // ClipboardMonitor poll doesn't re-push this exact content.
     fun sendClip(text: String): Boolean {
         if (text.isEmpty()) return false
         val ws = activeWs ?: return false
         val id = randomId()
         return try {
             ownLastClipId = id
+            lastSentHash = clipHash(text)
             ws.send(
                 JSONObject()
                     .put("type", "clip")
@@ -356,6 +389,20 @@ class MastermindService : Service() {
         } catch (_: Exception) {
             ownLastClipId = null
             false
+        }
+    }
+
+    // Task 2.2 — write inbound fleet text to the system clipboard so Android
+    // apps see it natively. Must run on the main thread (ClipboardManager).
+    private fun writeSystemClipboard(text: String) {
+        mainHandler.post {
+            try {
+                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("mastermind", text))
+            } catch (_: Exception) {
+                // Android 10+ background-write restriction or no focus — the
+                // UI's Copy button stays the reliable path; never crash.
+            }
         }
     }
 

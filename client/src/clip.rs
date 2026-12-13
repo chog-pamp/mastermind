@@ -1,4 +1,6 @@
 // Task 1.8 — desktop clipboard write backend (Wayland wl-copy, X11 xclip).
+// Task 2.2 — clipboard READ backend (wl-paste / xclip -o) + sha-256 hashing
+// for the echo-loop guard.
 //
 // Discovery happens lazily on every clip write (sessions come and go), but
 // the STARTUP probe is what gets logged once so the operator knows which
@@ -10,6 +12,7 @@
 //      /tmp/.X11-unix (Xvfb displays count — they accept clipboard writes).
 //   3. Neither usable → the caller logs a clear warning ONCE and no-ops.
 use std::path::Path;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct Backend {
@@ -78,9 +81,64 @@ pub fn discover() -> Option<Backend> {
 // One-line status for the startup log ("clip backend: …" / "none").
 pub fn describe() -> String {
     match discover() {
-        Some(b) if b.wayland => format!("wl-copy (WAYLAND_DISPLAY={})", b.display),
+        Some(b) if b.wayland => {
+            let paste = if which("wl-paste") { "wl-paste" } else { "wl-copy (no wl-paste — read unavailable)" };
+            format!("{paste} + wl-copy (WAYLAND_DISPLAY={})", b.display)
+        }
         Some(b) => format!("xclip (DISPLAY={})", b.display),
         None => "NONE — no wayland/X display found; inbound clips will be logged and dropped".into(),
+    }
+}
+
+// Task 2.2 — sha-256 of a clip text, hex, first 16 chars. The shared
+// echo-loop guard (PROTOCOL.md v1.5) compares ONLY hash prefixes; both
+// clients and the poll job use this exact function so equality holds.
+pub fn clip_hash(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    hex_prefix(&digest, 8) // 8 bytes = 16 hex chars
+}
+
+fn hex_prefix(bytes: &[u8], n: usize) -> String {
+    bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
+}
+
+// Read the current desktop clipboard text (None = empty/unavailable).
+// Wayland uses wl-paste (xclip -o does not speak Wayland); X11 uses
+// `xclip -selection clipboard -o`. Errors and empty output → None; the
+// poll job treats None as "nothing to sync" and stays silent.
+pub async fn read() -> Option<String> {
+    let b = discover()?;
+    let mut cmd = tokio::process::Command::new(if b.wayland { "wl-paste" } else { "xclip" });
+    if b.wayland {
+        if !which("wl-paste") {
+            return None;
+        }
+        cmd.env("WAYLAND_DISPLAY", &b.display);
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+            cmd.env("XDG_RUNTIME_DIR", dir);
+        }
+        cmd.args(["--no-newline", "--type", "text/plain;charset=utf-8"]);
+    } else {
+        cmd.env("DISPLAY", &b.display)
+            .args(["-selection", "clipboard", "-o"]);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::null());
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        cmd.output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
     }
 }
 
