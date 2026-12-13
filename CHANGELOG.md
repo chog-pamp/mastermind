@@ -279,3 +279,17 @@ Shipped: per-device cert-authenticated shares (folders drive) — hub REST + gra
 **[NEEDS YOUR ANSWER]** The share_evt notification shipped (see above — it was trivially small). It only fires on put/delete and toasts `📄 <share>/<path> — <from>`. Want it quieter (silent log only), or should deletes be dropped and only uploads toast? Say the word; one line each way.
 
 **[NEEDS YOUR ANSWER]** Should the Files card get a "New share" + grant-management UI for can_enroll=1 devices (the REST endpoints exist, there's just no phone UI)? Default: parked for the full-screen redesign follow-up.
+
+## Task 2.1 — UI redesign (v0.9.0)
+
+Shipped: full Operate-mode redesign of the Android control console — presentation only, zero logic changes (no new protocol frames, no new permissions, no hub changes). Android versionCode 11 / versionName 0.9.0.
+
+- **Structure over stacking**: the old single vertical wall of similar boxes is now a LazyColumn with a clear top-to-bottom hierarchy: (1) compact CONNECTION header (app name, live status chip, device id line, raw service status) → update banner → (2) action zones as distinct cards: Fleet, Clipboard, Rig commands, Files → (3) visually SEPARATED ADMIN zone (thin ADMIN divider + tinted card) containing Device trust, Onboarding (Enroll/Join), and Connection setup (Hub URL/Device ID + Save&connect, auto-expanded when unconfigured). Footer keeps the advertised caps line.
+- **Material 3 properly**: colorScheme tokens throughout, dynamic color (`dynamicDark/LightColorScheme`) on API 31+ with a tasteful indigo fallback for both dark and light, consistent 16dp card radii, elevation used sparingly (1dp action cards, flat admin card).
+- **Status chip**: colored dot (green online, primary connecting, amber reconnecting, grey stopped) that PULSES while connecting/reconnecting; humanized label; the exact service message stays as a caption line underneath.
+- **States everywhere**: every async section has a loading row (spinner + label), an empty state (one-line hint) and inline error text: Fleet, Rig commands, Files (shares list + folder listing + busy lines), Trust ("checking trust…"), Clipboard.
+- **Touch + feedback**: 48dp minimum targets on all list rows and buttons; haptic feedback on command fire, clip copy and clip push; subtle AnimatedVisibility on Trust sub-lists, folder navigation and Connection setup.
+- **Danger styling**: Disconnect, Clear PIN, Delete file and destructive presets (⚠) render in the error color, never next to primary actions.
+- **Micro-copy**: "Push clipboard", "Copy", "Download", "Install" (update banner now a primaryContainer card with installed-vs-available versions); fleet rows read "online · 87% · charging".
+- Dialogs (Enroll QR, Join, destructive PIN prompt, PIN set, share-sheet destination) keep identical behavior/logic; PIN dialog error text now uses the error color.
+- Known gaps: camera scan for "Join via QR" is still paste-only (unchanged); on-device visual confirmation of the redesign is on leo.
