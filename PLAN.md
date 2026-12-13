@@ -423,3 +423,25 @@ Expected: scrcpy window shows the Pixel. Commit.
 - Immich/Vaultwarden/Syncthing TRANSPORTS stay as the engines; Mastermind only surfaces their status (Task 6.3) — never re-implements them
 - Email/calendar → MXroute track
 - Router DHCP DNS change → blocked on leo's router access (Task 5.0 step 4)
+
+---
+
+# Plan v0.12.0 — nav restructure, peer management, clipboard history, update cadence
+
+ leo's direction (2026-12-14): bottom pill nav instead of one stacked page; peer management page; file share page; clipboard sync page; settings page; homepage keeps connection + actions; auto-connect on start; update check every 30 s; no Push button (latest entry + history w/ copy/pin/delete); commands → "actions" later (phonebox-esque, premade + user-created, phone actions too). Step 1: desktop enrollment must work; step 2: file share setup.
+
+## Findings that motivated this plan
+- pixel IS can_enroll (DB verified) — the "not admin" experience was an old-app-version artifact → app_version reporting + faster update checks fix the class.
+- An enroll attempted from an old app version created an orphaned device row + WG peer (cleaned up manually). Root cause: old app had no Copy bundle + no version visibility.
+- No peer-removal surface exists; hub can drive the wg-easy API (passwordless, loopback-locked).
+
+## Changes
+1. Hub — protocol v1.6 additive: hello carries `app_version`; /devices + Fleet UI show it. Version visibility becomes first-class.
+2. Hub — WG peer management (can_enroll gated): GET /wg/peers (name, address, pubkey, last handshake, enabled), DELETE /wg/peers/:id, POST /wg/peers {name} via the wg-easy loopback API. Never expose keys in responses.
+3. Hub — clip history API: GET /clips (50 newest, pinned first), POST /clips/:id/pin|unpin (pinned column; pinned rows immune to prune), DELETE /clips/:id.
+4. Android — bottom pill nav: HOME (connection header + actions), PEERS (fleet list + WG peer management), FILES, CLIPBOARD (latest entry; history sheet with copy/pin/delete), SETTINGS (Trust, Onboarding, Connection setup, auto-sync toggles). Remove Push clipboard button.
+5. Android — auto-connect on app start (service auto-start when config present) + update check every 30 s using ETag conditional requests (GitHub: 304s don't count against rate limits; backoff on 429/403).
+6. Android — update banner strengthened: current vs available version visible in header.
+
+## Deferred (next plan, Task 3.0 "Actions")
+- commands → "actions": premade library + user-created; kinds: shell (rig), phone actions (notify, open_url, flashlight, volume, dnd, clipboard_write, hotspot via shizuku), phonebox-style device actions; per-action target + icon + PIN flag; stored in DB, synced via a catalog frame (like presets but richer). Designed AFTER v0.12.0 ships and gets dogfooded.
