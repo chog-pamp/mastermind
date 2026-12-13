@@ -104,3 +104,33 @@ WS changes (both additive, old clients unaffected):
 - Source→target authorization moved from the presets.json `acl` map to the
   `cmd_acl` table (materialized once from presets.json at migration; edited
   via POST /trust/acl afterwards). Denial is logged {from, to, preset}.
+
+## v1.4 — Task 2.0b: hub-hosted folders drive (additive)
+
+REST surface (device-auth via cert; share ACCESS always requires a grant row
+for the requesting device — no grant = 403, even for can_enroll admins):
+
+- `GET /shares` → `{ shares: [{ name, rw, created_at [, grants] }] }` — the
+  requester's grants; `can_enroll=1` devices see ALL shares plus the per-share
+  `grants` map. `rw` is 'ro' | 'rw' | null.
+- `POST /shares { name }` (can_enroll=1) — name must match
+  `[a-z0-9_-]{2,32}`; creates `data/shares/<name>/`.
+- `DELETE /shares/:name` (can_enroll=1) — removes the folder + grants.
+- `POST /shares/:name/grant { device, rw }` (can_enroll=1) — device must be
+  in the inventory. `DELETE /shares/:name/grant/:device` revokes.
+- `GET /shares/:name/list?path=` (ro|rw) → `{ entries: [{ name, size, mtime,
+  isDir }] }`. Empty path = the share root.
+- `GET /shares/:name/file?path=` (ro|rw) — streamed download.
+- `PUT /shares/:name/file?path=` (rw) — raw `application/octet-stream` upload,
+  piped to disk (never buffered), 512 MB per-file cap; overrun aborts the
+  socket, partial file is deleted.
+- `DELETE /shares/:name/file?path=` (rw).
+- PATH SAFETY: any path with a `..` segment, a NUL, an absolute form, or one
+  whose resolution escapes the share root → 400. Parents are created on
+  upload; '' as a file path is refused.
+
+WS changes (additive, old clients unaffected):
+
+- `share_evt { share, from, path, op }` — hub fan-out to every OTHER online
+  device after a share file put/delete. Informational; clients that don't
+  know the frame just log/ignore it.

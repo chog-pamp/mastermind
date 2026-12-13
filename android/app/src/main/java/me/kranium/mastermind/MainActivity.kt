@@ -5,13 +5,17 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,9 +23,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -42,6 +49,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import org.json.JSONObject
+import java.io.File
+
+// Task 2.0b helpers — humanized file size + share-relative path joins.
+private fun humanSize(b: Long): String = when {
+    b >= 1_000_000_000 -> "%.1f GB".format(b / 1.0e9)
+    b >= 1_000_000 -> "%.1f MB".format(b / 1.0e6)
+    b >= 1_000 -> "%.1f KB".format(b / 1.0e3)
+    else -> "$b B"
+}
+
+private fun joinPath(base: String, name: String): String =
+    if (base.isEmpty()) name else "$base/$name"
 
 // Mastermind Android client — config screen (Task 1.4b).
 // Hub URL + device id, persisted via ConfigStore (SharedPreferences); the
@@ -56,10 +75,17 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) {
             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        // Task 2.0b share-sheet target: ACTION_SEND with EXTRA_STREAM (the
+        // manifest advertises application/*) → hand the Uri to the Files card
+        // dialog, which picks a destination share and uploads it.
+        val incoming: Uri? = if (intent?.action == Intent.ACTION_SEND) {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        } else null
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    ConfigScreen()
+                    ConfigScreen(incomingUri = incoming)
                 }
             }
         }
@@ -67,7 +93,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun ConfigScreen() {
+fun ConfigScreen(incomingUri: Uri? = null) {
     val ctx = LocalContext.current
     var hubUrl by remember { mutableStateOf(ConfigStore.load(ctx).hubUrl) }
     var deviceId by remember { mutableStateOf(ConfigStore.load(ctx).deviceId) }
@@ -111,6 +137,95 @@ fun ConfigScreen() {
     // THIS interface; desktop/other UIs render the same endpoint.
     var fleet by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
 
+    // Task 2.0b — Files card state: shares list (null = loading), open share
+    // + cwd + entries, busy/message lines. Share-sheet incoming Uri (if any)
+    // seeds the destination-share dialog on first open.
+    var shares by remember { mutableStateOf<List<Shares.ShareInfo>?>(null) }
+    var filesShare by remember { mutableStateOf<Shares.ShareInfo?>(null) }
+    var filesPath by remember { mutableStateOf("") }
+    var filesList by remember { mutableStateOf<List<Shares.Entry>?>(null) }
+    var filesBusy by remember { mutableStateOf<String?>(null) }
+    var filesMsg by remember { mutableStateOf<String?>(null) }
+    var pendingUpload by remember { mutableStateOf(incomingUri) }
+    fun refreshShares() {
+        Thread {
+            shares = try { Shares.list(ctx) } catch (e: Exception) { emptyList() }
+        }.start()
+    }
+
+    fun loadFiles() {
+        val s = filesShare ?: return
+        filesList = null
+        Thread {
+            try {
+                filesList = Shares.listFiles(ctx, s.name, filesPath)
+            } catch (e: Exception) {
+                filesMsg = e.message
+                filesList = emptyList()
+            }
+        }.start()
+    }
+
+    fun openShare(s: Shares.ShareInfo) {
+        filesShare = s
+        filesPath = ""
+        filesMsg = null
+        loadFiles()
+    }
+
+    fun downloadFile(e: Shares.Entry) {
+        val s = filesShare ?: return
+        filesBusy = "downloading ${e.name}…"
+        Thread {
+            try {
+                val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir
+                val out = File(File(dir, s.name).apply { mkdirs() }, e.name)
+                Shares.download(ctx, s.name, joinPath(filesPath, e.name), out)
+                filesMsg = "saved ${out.absolutePath}"
+            } catch (err: Exception) {
+                filesMsg = err.message
+            }
+            filesBusy = null
+        }.start()
+    }
+
+    fun deleteFile(e: Shares.Entry) {
+        val s = filesShare ?: return
+        filesBusy = "deleting ${e.name}…"
+        Thread {
+            try {
+                Shares.deleteFile(ctx, s.name, joinPath(filesPath, e.name))
+                filesMsg = "deleted ${e.name}"
+            } catch (err: Exception) {
+                filesMsg = err.message
+            }
+            filesBusy = null
+            loadFiles()
+        }.start()
+    }
+
+    // ACTION_OPEN_DOCUMENT picker result → stream the Uri into the open share.
+    fun uploadPicked(uri: Uri, share: String, base: String) {
+        filesBusy = "uploading…"
+        Thread {
+            try {
+                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "upload.bin"
+                val tmp = Shares.copyStreamToCache(ctx, uri, "upload.bin")
+                    ?: throw Exception("cannot read the picked file")
+                try { Shares.upload(ctx, share, joinPath(base, name), tmp) } finally { tmp.delete() }
+                filesMsg = "uploaded $name"
+            } catch (err: Exception) {
+                filesMsg = err.message
+            }
+            filesBusy = null
+            filesShare?.let { if (it.name == share) loadFiles() }
+        }.start()
+    }
+
+    val pickUpload = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null && filesShare != null) uploadPicked(uri, filesShare!!.name, filesPath) }
+
     fun refreshFleet() {
         Thread {
             val arr = Trust.devices(ctx) ?: return@Thread
@@ -136,7 +251,7 @@ fun ConfigScreen() {
 
     // Fetch the trust state once on open: a 403 (this device is not an
     // enroller) is itself the signal that hides the Trust section + Enroll.
-    LaunchedEffect(Unit) { refreshTrust() }
+    LaunchedEffect(Unit) { refreshTrust(); refreshShares() }
 
     // Follow the service status + live caps while the screen is open; every
     // ~15s also refresh the Fleet card's /devices snapshot (cheap: one REST
@@ -516,6 +631,122 @@ fun ConfigScreen() {
             }
         }
 
+        // Task 2.0b — Files card: hub-hosted folders drive. Same card pattern
+        // as the other sections (titleMedium header, 12dp rhythm,
+        // OutlinedButton actions, MaterialTheme tokens only). Rows are ≥48dp
+        // touch targets; file rows show name + humanized size + actions.
+        Spacer(Modifier.height(16.dp))
+        Text("Files", style = MaterialTheme.typography.titleMedium)
+        val sh = shares
+        when {
+            sh == null -> Row( // loading state — never a frozen blank
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Text("loading shares…", style = MaterialTheme.typography.bodySmall)
+            }
+            filesShare == null && sh.isEmpty() -> Text( // empty state
+                "No shares yet — an enroller device can create one (POST /shares) and grant you access.",
+                style = MaterialTheme.typography.bodySmall
+            )
+            else -> {
+                filesBusy?.let {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text(it, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                filesMsg?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth())
+                }
+                val s = filesShare
+                if (s == null) {
+                    // Share list: tap to browse (needs a grant; rw shown).
+                    for (share in sh) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable(enabled = share.rw != null) { openShare(share) },
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                        ) {
+                            Text("▸", style = MaterialTheme.typography.bodySmall)
+                            Text(share.name, modifier = Modifier.weight(1f))
+                            Text(share.rw ?: "no access", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(onClick = { filesShare = null; filesMsg = null }) { Text("← Shares") }
+                        OutlinedButton(onClick = { filesMsg = null; loadFiles() }) { Text("↻ Refresh") }
+                        if (s.rw == "rw") {
+                            OutlinedButton(onClick = { pickUpload.launch(arrayOf("*/*")) }) { Text("Upload here") }
+                        }
+                    }
+                    val fl = filesList
+                    if (fl == null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Text("listing ${if (filesPath.isEmpty()) "/" else filesPath}…",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    } else {
+                        if (filesPath.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    .clickable { filesPath = filesPath.substringBeforeLast('/'); loadFiles() },
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                            ) {
+                                Text("◂", style = MaterialTheme.typography.bodySmall)
+                                Text("..", modifier = Modifier.weight(1f))
+                            }
+                        }
+                        for (e in fl) {
+                            if (e.isDir) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                        .clickable { filesPath = joinPath(filesPath, e.name); loadFiles() },
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                                ) {
+                                    Text("▸", style = MaterialTheme.typography.bodySmall)
+                                    Text(e.name, modifier = Modifier.weight(1f))
+                                    Text(humanSize(e.size), style = MaterialTheme.typography.bodySmall)
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                                ) {
+                                    Text("•", style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        "${e.name} · ${humanSize(e.size)}",
+                                        modifier = Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    OutlinedButton(
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        onClick = { downloadFile(e) }
+                                    ) { Text("⬇") }
+                                    if (s.rw == "rw") {
+                                        OutlinedButton(
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            onClick = { deleteFile(e) }
+                                        ) { Text("🗑") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Task 1.8 — global clipboard sync (protocol v1.2). Read-side: the
         // latest clip pushed by any OTHER fleet device (or the reconnect
         // catch-up). Push-side: reads THIS app's clipboard — the app is
@@ -660,6 +891,59 @@ fun ConfigScreen() {
                 },
                 dismissButton = {
                     TextButton(onClick = { showPinSet = false }) { Text("Cancel") }
+                }
+            )
+        }
+
+        // Task 2.0b — share-sheet destination: an ACTION_SEND EXTRA_STREAM
+        // lands here (manifest intent-filter) → pick one of THIS device's
+        // rw shares → upload. Cancel clears the pending Uri.
+        if (pendingUpload != null) {
+            AlertDialog(
+                onDismissRequest = { pendingUpload = null },
+                title = { Text("Send file to…") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "Pick a writable share for the incoming file.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        val rwShares = shares?.filter { it.rw == "rw" } ?: emptyList()
+                        if (rwShares.isEmpty()) {
+                            Text("No writable shares.", style = MaterialTheme.typography.bodySmall)
+                        }
+                        for (share in rwShares) {
+                            OutlinedButton(
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                onClick = {
+                                    val uri = pendingUpload
+                                    pendingUpload = null
+                                    if (uri != null) {
+                                        Thread {
+                                            filesBusy = "uploading to ${share.name}…"
+                                            try {
+                                                val name = uri.lastPathSegment
+                                                    ?.substringAfterLast('/') ?: "upload.bin"
+                                                val tmp = Shares.copyStreamToCache(ctx, uri, "share-in.bin")
+                                                    ?: throw Exception("cannot read the shared file")
+                                                try {
+                                                    Shares.upload(ctx, share.name, name, tmp)
+                                                } finally { tmp.delete() }
+                                                filesMsg = "uploaded $name to ${share.name}"
+                                            } catch (err: Exception) {
+                                                filesMsg = err.message
+                                            }
+                                            filesBusy = null
+                                        }.start()
+                                    }
+                                }
+                            ) { Text(share.name) }
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { pendingUpload = null }) { Text("Cancel") }
                 }
             )
         }

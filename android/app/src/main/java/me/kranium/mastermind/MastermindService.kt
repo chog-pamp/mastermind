@@ -290,6 +290,15 @@ class MastermindService : Service() {
                             }
                         }
                     }
+                    "share_evt" -> {
+                        // v1.4 (Task 2.0b): a fleet device uploaded/deleted a
+                        // file in a shared folder — lightweight notification.
+                        val share = frame.optString("share")
+                        val from = frame.optString("from")
+                        val path = frame.optString("path")
+                        val op = frame.optString("op")
+                        toast("${if (op == "put") "📄" else "🗑"} $share/$path — $from")
+                    }
                     // hello_ok (late duplicate), hb_ok (reserved), error → ignore
                 }
             }

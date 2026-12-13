@@ -8,9 +8,10 @@ import Database from 'better-sqlite3';
 import { WebSocket, WebSocketServer } from 'ws';
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync,
+         createReadStream, createWriteStream, readdirSync, statSync } from 'node:fs';
 import zlib from 'node:zlib';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 process.loadEnvFile(); // .env — MIND_TOKEN lives here, never in code
@@ -132,6 +133,26 @@ function migrate007() {
   }
 }
 migrate007();
+
+// Task 2.0b: hub-hosted folders drive (see migrations/008-shares.sql). A
+// share is one folder under data/shares/<name>/; access is grant-table-only
+// (NO grant row = NO access, admins included). The folder root is created at
+// every boot so shares survive even if data/ was cleaned.
+function migrate008() {
+  db.exec(`CREATE TABLE IF NOT EXISTS shares (
+    name       TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS share_grants (
+    share_name TEXT NOT NULL,
+    device_id  TEXT NOT NULL,
+    rw         TEXT NOT NULL CHECK (rw IN ('ro','rw')),
+    PRIMARY KEY (share_name, device_id))`);
+  mkdirSync(join(ROOT, 'data', 'shares'), { recursive: true });
+}
+migrate008();
+
+// Folder root for every share (created at boot above; gitignored).
+const SHARES_ROOT = join(ROOT, 'data', 'shares');
 
 // --- trust helpers (Task 2.0a) ---------------------------------------------
 const scryptN = 16384, scryptR = 8, scryptP = 1, scryptKeyLen = 32;
@@ -886,6 +907,237 @@ app.delete('/trust/pin', { preHandler: [deviceAuth, requireEnroller] }, async (r
   db.prepare('UPDATE devices SET pin_hash = NULL WHERE id = ?').run(device);
   app.log.info({ by: req.device, device }, 'destructive PIN cleared');
   return { ok: true, device, has_pin: false };
+});
+
+// --- Task 2.0b: hub-hosted folders drive -------------------------------------
+// One folder per share under data/shares/<name>/, per-device ro/rw grants in
+// share_grants. Identity = cert CN (deviceAuth); share access requires a
+// grant row for the requesting device (admins list all shares but need a
+// grant to actually touch files). No wildcard grants, no guest tiers.
+
+const SHARE_NAME_RE = /^[a-z0-9_-]{2,32}$/;
+const SHARE_CAP = 512 * 1024 * 1024; // bytes, enforced per upload
+
+// PATH SAFETY (the #1 review point): a device-supplied path must resolve to
+// a location INSIDE its share root. No NUL, not absolute, no '..' segment,
+// and path.resolve against the share root must stay inside it — all four
+// checks, belt and suspenders. Returns the absolute path ('' → the share
+// root itself, callers that need a FILE must reject '' first) or null.
+function resolveSharePath(shareName, rel) {
+  if (typeof rel !== 'string' || rel.includes('\0')) return null;
+  if (rel.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rel)) return null;
+  if (rel.split(/[/\\]/).some(p => p === '..')) return null;
+  const root = resolve(join(SHARES_ROOT, shareName));
+  const abs = rel === '' ? root : resolve(root, rel);
+  if (abs !== root && !abs.startsWith(root + sep)) return null;
+  return abs;
+}
+
+// 'ro' | 'rw' | null (no grant = no access, even for can_enroll admins).
+const shareGrant = db.prepare(
+  'SELECT rw FROM share_grants WHERE share_name = ? AND device_id = ?');
+
+// Raw stream uploads: octet-stream bodies are NEVER buffered — the parser
+// resolves immediately without consuming the payload and the PUT handler
+// pipes request.raw straight to disk. This deliberately bypasses the JSON
+// bodyLimit; the 512 MB cap is enforced by counting bytes while streaming.
+app.addContentTypeParser('application/octet-stream', (_req, _payload, done) => done(null));
+
+app.get('/shares', { preHandler: deviceAuth }, async (req) => {
+  const grantRows = db.prepare(
+    'SELECT share_name, device_id, rw FROM share_grants ORDER BY share_name, device_id').all();
+  const grantsOf = name => grantRows.filter(g => g.share_name === name)
+    .map(g => ({ device: g.device_id, rw: g.rw }));
+  const admin = canEnroll(req.device);
+  const mine = db.prepare(
+    'SELECT name, created_at FROM shares ORDER BY name').all();
+  return {
+    shares: mine
+      .filter(s => admin || shareGrant.get(s.name, req.device))
+      .map(s => ({
+        name: s.name,
+        created_at: s.created_at,
+        rw: shareGrant.get(s.name, req.device)?.rw ?? null,
+        ...(admin ? { grants: grantsOf(s.name) } : {}),
+      })),
+  };
+});
+
+app.post('/shares', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const { name } = req.body || {};
+  if (typeof name !== 'string' || !SHARE_NAME_RE.test(name)) {
+    return reply.code(400).send({ error: 'share name must match [a-z0-9_-]{2,32}' });
+  }
+  if (db.prepare('SELECT name FROM shares WHERE name = ?').get(name)) {
+    return reply.code(409).send({ error: `share ${name} already exists` });
+  }
+  mkdirSync(join(SHARES_ROOT, name), { recursive: true });
+  db.prepare('INSERT INTO shares (name, created_at) VALUES (?, ?)').run(name, nowIso());
+  app.log.info({ by: req.device, share: name }, 'share created');
+  return reply.code(201).send({ ok: true, name });
+});
+
+app.delete('/shares/:name', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const { name } = req.params;
+  if (!SHARE_NAME_RE.test(name)) return reply.code(400).send({ error: 'bad share name' });
+  if (!db.prepare('SELECT name FROM shares WHERE name = ?').get(name)) {
+    return reply.code(404).send({ error: 'unknown share' });
+  }
+  // name is regex-validated ([a-z0-9_-]{2,32}, no dots/slashes) so this
+  // rmSync can only ever land inside data/shares/.
+  rmSync(join(SHARES_ROOT, name), { recursive: true, force: true });
+  db.prepare('DELETE FROM share_grants WHERE share_name = ?').run(name);
+  db.prepare('DELETE FROM shares WHERE name = ?').run(name);
+  app.log.info({ by: req.device, share: name }, 'share deleted');
+  return { ok: true };
+});
+
+app.post('/shares/:name/grant', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const { name } = req.params;
+  const { device, rw } = req.body || {};
+  if (!SHARE_NAME_RE.test(name) || !db.prepare('SELECT name FROM shares WHERE name = ?').get(name)) {
+    return reply.code(404).send({ error: 'unknown share' });
+  }
+  if (typeof device !== 'string' || !db.prepare('SELECT 1 FROM devices WHERE id = ?').get(device)) {
+    return reply.code(404).send({ error: `unknown device: ${String(device)}` });
+  }
+  if (rw !== 'ro' && rw !== 'rw') {
+    return reply.code(400).send({ error: "rw must be 'ro' or 'rw'" });
+  }
+  db.prepare(`INSERT INTO share_grants (share_name, device_id, rw) VALUES (?, ?, ?)
+              ON CONFLICT (share_name, device_id) DO UPDATE SET rw = excluded.rw`)
+    .run(name, device, rw);
+  app.log.info({ by: req.device, share: name, device, rw }, 'share granted');
+  return { ok: true, share: name, device, rw };
+});
+
+app.delete('/shares/:name/grant/:device', { preHandler: [deviceAuth, requireEnroller] },
+  async (req, reply) => {
+    const { name, device } = req.params;
+    if (!SHARE_NAME_RE.test(name) || !db.prepare('SELECT name FROM shares WHERE name = ?').get(name)) {
+      return reply.code(404).send({ error: 'unknown share' });
+    }
+    if (!db.prepare('SELECT 1 FROM devices WHERE id = ?').get(device)) {
+      return reply.code(404).send({ error: 'unknown device' });
+    }
+    db.prepare('DELETE FROM share_grants WHERE share_name = ? AND device_id = ?').run(name, device);
+    app.log.info({ by: req.device, share: name, device }, 'share grant revoked');
+    return { ok: true };
+  });
+
+// Fan-out a share_evt to every OTHER online device (like clip). Trivial by
+// design: clients that don't know the frame just log it and move on.
+function fanOutShareEvt(fromDevice, share, path, op) {
+  const frame = { type: 'share_evt', share, from: fromDevice, path, op };
+  for (const [dev, sws] of sockets) {
+    if (dev !== fromDevice) sendFrame(sws, frame);
+  }
+}
+
+const shareAccess = (req, reply, need) => {
+  const { name } = req.params;
+  if (!SHARE_NAME_RE.test(name)) {
+    reply.code(400).send({ error: 'bad share name' });
+    return null;
+  }
+  const rw = shareGrant.get(name, req.device)?.rw ?? null;
+  if (!rw) {
+    reply.code(403).send({ error: `no grant on share ${name}` });
+    return null;
+  }
+  if (need === 'rw' && rw !== 'rw') {
+    reply.code(403).send({ error: `share ${name} is read-only for ${req.device}` });
+    return null;
+  }
+  return name;
+};
+
+app.get('/shares/:name/list', { preHandler: deviceAuth }, async (req, reply) => {
+  const name = shareAccess(req, reply, 'ro');
+  if (!name) return;
+  const dir = resolveSharePath(name, req.query.path || '');
+  if (!dir) return reply.code(400).send({ error: 'invalid path' });
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (e) {
+    return reply.code(e.code === 'ENOENT' ? 404 : 400).send({ error: e.message });
+  }
+  return {
+    entries: entries.map(e => {
+      const st = statSync(join(dir, e.name));
+      return { name: e.name, size: st.size, mtime: st.mtimeMs, isDir: e.isDirectory() };
+    }),
+  };
+});
+
+app.get('/shares/:name/file', { preHandler: deviceAuth }, async (req, reply) => {
+  const name = shareAccess(req, reply, 'ro');
+  if (!name) return;
+  const file = resolveSharePath(name, req.query.path || '');
+  if (!file) return reply.code(400).send({ error: 'invalid path' });
+  let st;
+  try { st = statSync(file); } catch { return reply.code(404).send({ error: 'not found' }); }
+  if (st.isDirectory()) return reply.code(400).send({ error: 'path is a directory' });
+  reply.header('content-length', st.size);
+  return reply.send(createReadStream(file)); // streamed, never buffered
+});
+
+app.put('/shares/:name/file', { preHandler: deviceAuth }, async (req, reply) => {
+  const name = shareAccess(req, reply, 'rw');
+  if (!name) return;
+  const rel = req.query.path || '';
+  // '' is the share root (a folder) — file PUT/DELETE need a real path.
+  if (rel === '') return reply.code(400).send({ error: 'invalid path' });
+  const file = resolveSharePath(name, rel);
+  if (!file) return reply.code(400).send({ error: 'invalid path' });
+  // Cheap pre-check: an honest Content-Length over the cap dies here without
+  // reading a single body byte.
+  const len = Number(req.headers['content-length'] ?? NaN);
+  if (Number.isFinite(len) && len > SHARE_CAP) {
+    req.raw.resume();
+    return reply.code(413).send({ error: `upload exceeds the ${SHARE_CAP} byte cap` });
+  }
+  // mkdir parents so share/<subdir>/<file> uploads just work.
+  mkdirSync(dirname(file), { recursive: true });
+  let sent = 0, overrun = false;
+  try {
+    await new Promise((res, rej) => {
+      const out = createWriteStream(file);
+      req.raw.on('data', chunk => {
+        sent += chunk.length;
+        if (sent > SHARE_CAP) { overrun = true; rej(new Error('cap overrun')); }
+      });
+      req.raw.on('error', rej);
+      out.on('error', rej);
+      out.on('finish', res);
+      req.raw.pipe(out);
+    });
+  } catch { /* overrun or socket death — cleanup below */ }
+  if (overrun) {
+    rmSync(file, { force: true });
+    req.raw.destroy(); // abort the client mid-stream — it lied/overran the cap
+    app.log.warn({ by: req.device, share: name, path: rel }, 'upload aborted: cap overrun');
+    return reply.code(413).send({ error: `upload aborted: over the ${SHARE_CAP} byte cap` });
+  }
+  app.log.info({ by: req.device, share: name, path: rel, bytes: sent }, 'share upload');
+  fanOutShareEvt(req.device, name, rel, 'put');
+  return { ok: true, bytes: sent, path: rel };
+});
+
+app.delete('/shares/:name/file', { preHandler: deviceAuth }, async (req, reply) => {
+  const name = shareAccess(req, reply, 'rw');
+  if (!name) return;
+  const rel = req.query.path || '';
+  if (rel === '') return reply.code(400).send({ error: 'invalid path' }); // '' = the share root
+  const file = resolveSharePath(name, rel);
+  if (!file) return reply.code(400).send({ error: 'invalid path' });
+  let st;
+  try { st = statSync(file); } catch { return reply.code(404).send({ error: 'not found' }); }
+  rmSync(file, { recursive: st.isDirectory(), force: true });
+  app.log.info({ by: req.device, share: name, path: req.query.path }, 'share delete');
+  fanOutShareEvt(req.device, name, req.query.path || '', 'delete');
+  return { ok: true };
 });
 
 // Live device state rides on the REST snapshot: devState (in-memory, WS

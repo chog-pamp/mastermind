@@ -18,6 +18,7 @@
 mod cache;
 mod clip;
 mod config;
+mod shares;
 
 use cache::Cache;
 use config::Config;
@@ -370,6 +371,15 @@ async fn run_session(cfg: &Config, cache: &Arc<Cache>) -> Result<(), bool> {
                             }
                         });
                     }
+                    Some("share_evt") => {
+                        // v1.4 (Task 2.0b): a fleet device uploaded/deleted a
+                        // file in a shared folder — informational log only.
+                        let share = v.get("share").and_then(|x| x.as_str()).unwrap_or("?");
+                        let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("?");
+                        let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                        let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("?");
+                        eprintln!("[client] share_evt: {op} {share}/{path} (from {from})");
+                    }
                     Some(other) => eprintln!("[client] unknown frame type: {other}"),
                     None => eprintln!("[client] frame without type: {v}"),
                 }
@@ -455,11 +465,38 @@ fn dechunk(body: &str) -> String {
 
 #[tokio::main]
 async fn main() {
-    let cfg_path = std::env::args().nth(1).unwrap_or_else(|| "./client.toml".into());
+    // Task 2.0b: one-shot shares CLI flags short-circuit the daemon loop —
+    // they run a single REST call over the same mTLS identity and exit.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let shares_cmd = match shares::parse_args(&argv) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("fatal: {e}"); std::process::exit(2); }
+    };
+    // Config path: the first positional that is not a shares flag nor one of
+    // the values a shares flag consumed (the old argv[1] behavior preserved).
+    let used: Vec<usize> = match &shares_cmd {
+        Some(c) => shares::used_indices(&argv, c),
+        None => Vec::new(),
+    };
+    let cfg_path = argv.iter().enumerate()
+        .find(|(i, a)| !used.contains(i) && !a.starts_with("--shares"))
+        .map(|(_, a)| a.clone())
+        .unwrap_or_else(|| "./client.toml".into());
     let cfg = match Config::load(&cfg_path) {
         Ok(c) => c,
         Err(e) => { eprintln!("fatal: {e}"); std::process::exit(2); }
     };
+    if let Some(cmd) = shares_cmd {
+        if !cfg.tls_enabled() {
+            eprintln!("fatal: shares commands need the mTLS endpoint (wss:// hub_url + client_cert)");
+            std::process::exit(2);
+        }
+        let tls = match load_client_identity(&cfg) {
+            Ok(t) => Some(t),
+            Err(e) => { eprintln!("fatal: {e}"); std::process::exit(2); }
+        };
+        std::process::exit(shares::run(&cfg, &tls, cmd).await);
+    }
     let cache = match Cache::open(&cfg.cache_path) {
         Ok(c) => Arc::new(c),
         Err(e) => { eprintln!("fatal: {e}"); std::process::exit(2); }
