@@ -311,3 +311,19 @@ Shipped: automatic BIDIRECTIONAL clipboard sync across the fleet, echo-loop-proo
 ## Task 2.2b — inbound clips auto-apply via accessibility context (v0.10.1)
 
 leo: "also auto push clipboard" — inbound fleet clips (desktop → phone) were written to the system clipboard from the background service context, which Android 13+ can silently drop. Fix: when the user's Clipboard auto-sync is enabled, the write is routed through the ClipboardMonitor (accessibility service) context — the same exemption that allows background READS covers WRITES from that process. Fallback to the plain service context when the monitor is off. versionCode 13.
+
+## Task 1.4c — desktop client (Tauri, v0.1.0)
+
+Shipped: the desktop client — a Tauri v2 shell on the Rust core — plus the `enroll` subcommand that gives a camera-less workstation a mTLS identity. Desktop v0.1.0 / client crate 0.11.0.
+
+- **Rust refactor (client/)**: all logic extracted into `client/src/lib.rs` + `daemon.rs` (connection loop, presets/ack_up/clip handling, cmd exec, /devices snapshot, tiny HTTP/1.1 client), keeping `main.rs` as the thin bin. pm2 'mastermind-rig' rebuilt and verified reconnecting live: hello_ok → 4 presets received → clip applied via xclip → 4 device rows cached. **The daemon binary and the desktop app now run the SAME crate.**
+- **New `mastermind-client enroll <bundle|-> [--force]`**: decodes an MM1. bundle (base64url + deflate-raw JSON — exact inverse of the hub's `encodeBundle` and `Enroll.kt.decode`), writes `~/.config/mastermind/{client.toml,<device>.crt,<device>.key,ca.crt,mastermind-<device>.conf}` (key chmod 600; refuses to overwrite without `--force`), prints next steps. Network-free; no daemon start, no service registration — an enrolled-but-unused config sits quietly (no restart loop).
+- **Desktop app (desktop/)**: single Tauri v2 window, plain HTML/CSS/JS (no framework), Operate-mode dark theme (CSS vars mirroring the phone: near-black bg, cards, uppercase section headers, green/grey status dots, error-tinted danger, 48px targets). Sections: Connection (status chip + device id), Fleet (GET /devices, 15 s auto-refresh), Clipboard (auto-sync via the embedded daemon's 2 s poll + echo guard — full auto-sync for free), Rig commands (presets from the pushed catalog → cmd_up over the daemon's live WS, results via ack_up), Files (shares REST: browse/upload/download/delete, downloads land in ~/Downloads/mastermind/). No Trust/Enroll UI — workstation enrolls via CLI, can_enroll stays false.
+- **Shared state**: `DaemonState` (status/presets/active WS writer + broadcast events) — the webview receives every daemon event as a Tauri `mm` event. Config at `~/.config/mastermind/client.toml`, cache at `~/.local/share/mastermind/cache.db`. Not-enrolled state shows the enroll instructions instead of panels.
+- **Desktop identity flow** documented in docs/DESKTOP.md: phone Enroll → Copy bundle (see Task 1.4c Android below) → file on workstation → `mastermind-client enroll bundle.txt` → `mastermind-client serve` (or the Tauri app) → row appears under Fleet on the phone. Bundle is single-use, 15-min.
+- **Build**: Linux .deb + .AppImage via the Tauri bundler. GUI visuals are on leo's workstation (rig has no real desktop session — build-time verification only).
+
+## Task 1.4c — Android v0.11.0 (Copy bundle)
+
+- Enroll dialog gains a **Copy bundle** button next to the QR: copies the raw MM1. bundle text to the clipboard ("Bundle copied — paste into a file on the desktop"), dialog stays open. This is how a camera-less desktop gets enrolled.
+- versionCode 14 / versionName 0.11.0; release built + apksigner-verified locally.

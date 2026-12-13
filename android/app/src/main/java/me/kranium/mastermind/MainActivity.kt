@@ -1382,6 +1382,20 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                                 "Single-use, valid 15 min. Scan from the new device's 'Join via QR'.",
                                 style = MaterialTheme.typography.bodySmall
                             )
+                            OutlinedButton(
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                onClick = {
+                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+                                        as ClipboardManager
+                                    cm.setPrimaryClip(
+                                        ClipData.newPlainText("Mastermind enroll bundle", qr)
+                                    )
+                                    Enroll.toast(
+                                        ctx,
+                                        "Bundle copied - paste into a file on the desktop"
+                                    )
+                                }
+                            ) { Text("Copy bundle") }
                         }
                         enrollMsg?.let {
                             Text(it, style = MaterialTheme.typography.bodySmall)

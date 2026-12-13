@@ -1,0 +1,23 @@
+[package]
+name = "mastermind-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Mastermind desktop client (Tauri shell on the Rust core) — Task 1.4c"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The SAME core the pm2 rig daemon runs — lib.rs, no forked logic.
+mastermind-client = { path = "../../client" }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+strip = true

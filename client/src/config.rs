@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     /// Hub base URL, ws(s)://host[:port]. "/ws" is appended if missing.
     pub hub_url: String,

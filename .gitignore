@@ -9,6 +9,9 @@ core.*
 client/target/
 client/cache.db
 client/cache.db-*
+# Tauri desktop build output
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
 # Task 1.7 PKI — private material NEVER in git; only the public CA cert
 pki/*
 !pki/ca.crt

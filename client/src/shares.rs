@@ -10,6 +10,7 @@
 // generalized here (GET JSON/bytes + PUT body).
 
 use crate::config::Config;
+use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -69,7 +70,7 @@ pub fn used_indices(args: &[String], cmd: &Cmd) -> Vec<usize> {
 }
 
 // Percent-encode a query-parameter value (everything but RFC 3986 unreserved).
-fn qenc(s: &str) -> String {
+pub fn qenc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
@@ -166,6 +167,79 @@ async fn http_call(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("bad status line: {}", head_txt.lines().next().unwrap_or("")))?;
     Ok((status, out))
+}
+
+// --- REST surface for embedders (Task 1.4c desktop Files panel) -------------
+// Thin typed wrappers over http_call; the CLI run() below and the Tauri app
+// share them.
+
+// One REST call against the hub. Returns the raw body on any status so the
+// caller can decide; errors are transport-level only.
+pub async fn rest(
+    cfg: &Config,
+    tls: &Option<Arc<rustls::ClientConfig>>,
+    method: &str,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> Result<(u16, Vec<u8>), String> {
+    http_call(tls, &cfg.http_base(), method, path, body, None).await
+}
+
+// GET /shares → {"shares":[{name, rw, ...}]}
+pub async fn list_shares(cfg: &Config, tls: &Option<Arc<rustls::ClientConfig>>) -> Result<Value, String> {
+    let (code, body) = rest(cfg, tls, "GET", "/shares", None).await?;
+    if code != 200 {
+        return Err(format!("HTTP {code}: {}", String::from_utf8_lossy(&body)));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("bad /shares json: {e}"))
+}
+
+// GET /shares/:name/list?path=… → {"entries":[{name,size,isDir,...}]}
+pub async fn list_files(
+    cfg: &Config,
+    tls: &Option<Arc<rustls::ClientConfig>>,
+    share: &str,
+    path: &str,
+) -> Result<Value, String> {
+    let p = format!("/shares/{}/list?path={}", share, qenc(path));
+    let (code, body) = rest(cfg, tls, "GET", &p, None).await?;
+    if code != 200 {
+        return Err(format!("HTTP {code}: {}", String::from_utf8_lossy(&body)));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("bad share listing json: {e}"))
+}
+
+// GET /shares/:name/file?path=… streamed to `out`; returns the file size.
+pub async fn download_file(
+    cfg: &Config,
+    tls: &Option<Arc<rustls::ClientConfig>>,
+    share: &str,
+    path: &str,
+    out: &Path,
+) -> Result<u64, String> {
+    let p = format!("/shares/{}/file?path={}", share, qenc(path));
+    let (code, _) = http_call(tls, &cfg.http_base(), "GET", &p, None, Some(out)).await?;
+    if code != 200 {
+        return Err(format!("HTTP {code} downloading {share}/{path}"));
+    }
+    Ok(std::fs::metadata(out).map(|m| m.len()).unwrap_or(0))
+}
+
+// PUT /shares/:name/file?path=… from a local file; returns the hub's body.
+pub async fn upload_file(
+    cfg: &Config,
+    tls: &Option<Arc<rustls::ClientConfig>>,
+    local: &Path,
+    share: &str,
+    path: &str,
+) -> Result<String, String> {
+    let data = std::fs::read(local).map_err(|e| format!("read {}: {e}", local.display()))?;
+    let p = format!("/shares/{}/file?path={}", share, qenc(path));
+    let (code, body) = rest(cfg, tls, "PUT", &p, Some(data)).await?;
+    if code != 200 && code != 201 {
+        return Err(format!("HTTP {code}: {}", String::from_utf8_lossy(&body)));
+    }
+    Ok(String::from_utf8_lossy(&body).trim().to_string())
 }
 
 // Run a parsed shares command against the hub. Returns the process exit code.

@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<!-- Mastermind desktop — Operate-mode UI (Task 1.4c). Plain HTML/CSS/JS:
+     dark theme via CSS vars mirroring the phone (M3-ish tokens), clear
+     sections, 48px targets, states everywhere, danger styling for destructive. -->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mastermind</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main id="app">
+    <!-- Connection -->
+    <section class="card" id="connection-card">
+      <header class="conn-row">
+        <div class="conn-left">
+          <h2 class="section-title">Connection</h2>
+          <div class="conn-line">
+            <span class="chip" id="conn-chip"><span class="dot dot-grey" id="conn-dot"></span><span id="conn-text">starting…</span></span>
+            <span class="muted" id="conn-device"></span>
+          </div>
+          <div class="muted small" id="conn-hub"></div>
+        </div>
+        <button class="btn ghost" id="btn-refresh-fleet">Refresh fleet</button>
+      </header>
+    </section>
+
+    <!-- Fleet -->
+    <section class="card">
+      <h2 class="section-title">Fleet</h2>
+      <div id="fleet-body" class="stack">
+        <div class="state muted">loading…</div>
+      </div>
+    </section>
+
+    <!-- Clipboard -->
+    <section class="card">
+      <h2 class="section-title">Clipboard</h2>
+      <div class="conn-line">
+        <span class="chip"><span class="dot dot-green"></span><span>auto-sync active</span></span>
+        <span class="muted small" id="clip-backend"></span>
+      </div>
+      <div class="muted small" id="clip-last">waiting for clipboard activity…</div>
+      <div class="muted tiny">Both directions: this desktop pushes local copies (2 s poll) and applies fleet clips automatically. Echo-loop guarded by content hash.</div>
+    </section>
+
+    <!-- Rig commands -->
+    <section class="card">
+      <h2 class="section-title">Rig commands</h2>
+      <div class="row">
+        <label class="muted small" for="cmd-target">Target</label>
+        <select id="cmd-target" class="select"></select>
+      </div>
+      <div id="cmd-presets" class="stack">
+        <div class="state muted">no presets received yet…</div>
+      </div>
+      <div class="muted small" id="cmd-result"></div>
+    </section>
+
+    <!-- Files -->
+    <section class="card">
+      <h2 class="section-title">Files</h2>
+      <div class="row">
+        <select id="file-share" class="select"><option value="">loading shares…</option></select>
+        <button class="btn ghost" id="btn-upload">Upload…</button>
+      </div>
+      <div class="muted small" id="file-path" style="margin-top:8px">/</div>
+      <div id="file-list" class="stack">
+        <div class="state muted">select a share</div>
+      </div>
+      <div class="muted small" id="file-result"></div>
+      <div class="muted tiny">Downloads land in ~/Downloads/mastermind/&lt;share&gt;/.</div>
+    </section>
+
+    <!-- Enroll notice (only when not enrolled) -->
+    <section class="card card-danger hidden" id="enroll-card">
+      <h2 class="section-title">Not enrolled</h2>
+      <p class="small">This workstation has no Mastermind identity yet. From the phone:</p>
+      <ol class="small">
+        <li>Fleet → <b>Enroll new device</b> → id <code>workstation</code></li>
+        <li><b>Copy bundle</b> (MM1. text, single-use, 15 min)</li>
+        <li>Save it to a file here, then run:<br><code>mastermind-client enroll bundle.txt</code></li>
+        <li>Restart this app — the row appears under Fleet.</li>
+      </ol>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

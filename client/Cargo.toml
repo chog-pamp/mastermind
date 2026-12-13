@@ -1,8 +1,12 @@
 [package]
 name = "mastermind-client"
-version = "0.1.0"
+version = "0.11.0"
 edition = "2021"
 description = "Mastermind headless client daemon — speaks Mastermind WS protocol v1 against the hub"
+
+[lib]
+name = "mastermind_client"
+path = "src/lib.rs"
 
 [[bin]]
 name = "mastermind-client"
@@ -22,6 +26,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 toml = "0.8"
 # Task 2.2: sha-256 clip hashing for the echo-loop guard (16-hex-char prefix).
 sha2 = "0.10"
+# Task 1.4c: enroll bundle decode — MM1.<base64url(deflate-raw(json))>.
+base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 opt-level = "s"

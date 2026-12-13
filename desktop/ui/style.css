@@ -1,0 +1,157 @@
+/* Mastermind desktop — Operate-mode theme (Task 1.4c).
+   CSS vars mirror the phone's M3-ish dark tokens: near-black bg, cards,
+   uppercase section headers, green/grey status dots, error-tinted danger. */
+
+:root {
+  --bg: #0b0e14;
+  --surface: #131722;
+  --surface-2: #1a2030;
+  --outline: #232a3c;
+  --on-surface: #e6eaf2;
+  --on-surface-muted: #8b93a7;
+  --primary: #34d399;
+  --primary-dim: #10b98122;
+  --error: #f87171;
+  --error-dim: #f8717118;
+  --warn: #fbbf24;
+  --radius: 14px;
+  --target: 48px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--on-surface);
+  font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  font-size: 15px;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 20px 18px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--outline);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+}
+
+.section-title {
+  margin: 0 0 12px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--on-surface-muted);
+}
+
+.muted { color: var(--on-surface-muted); }
+.small { font-size: 13px; }
+.tiny { font-size: 11px; }
+.hidden { display: none !important; }
+.stack { display: flex; flex-direction: column; gap: 8px; }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* Connection */
+.conn-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.conn-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--outline);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.dot-green { background: var(--primary); box-shadow: 0 0 6px #34d39988; }
+.dot-grey { background: #556074; }
+.dot-red { background: var(--error); box-shadow: 0 0 6px #f8717188; }
+.dot-amber { background: var(--warn); }
+
+/* Fleet rows */
+.fleet-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 6px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--outline);
+  border-radius: 10px;
+}
+.fleet-id { font-weight: 600; }
+.fleet-meta { margin-left: auto; display: flex; gap: 14px; align-items: center; color: var(--on-surface-muted); font-size: 12.5px; }
+
+/* Controls */
+.btn {
+  min-height: var(--target);
+  padding: 10px 18px;
+  border-radius: 10px;
+  border: 1px solid var(--outline);
+  background: var(--surface-2);
+  color: var(--on-surface);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.btn:hover { border-color: #34d39955; background: #1c2334; }
+.btn.primary { background: var(--primary-dim); border-color: #34d39966; color: var(--primary); }
+.btn.primary:hover { background: #10b98133; }
+.btn.ghost { background: transparent; }
+.btn.danger { color: var(--error); border-color: #f8717144; background: var(--error-dim); }
+.btn.danger:hover { border-color: var(--error); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.select {
+  min-height: var(--target);
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--outline);
+  background: var(--surface-2);
+  color: var(--on-surface);
+  font-size: 14px;
+  flex: 1;
+  min-width: 180px;
+}
+
+/* File rows */
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 4px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--outline);
+  border-radius: 10px;
+}
+.file-name { font-size: 14px; cursor: pointer; }
+.file-name.dir { color: var(--primary); font-weight: 600; }
+.file-size { margin-left: auto; color: var(--on-surface-muted); font-size: 12px; }
+
+/* States */
+.state { padding: 10px 4px; }
+.state.error { color: var(--error); }
+
+#cmd-result, #file-result { white-space: pre-wrap; word-break: break-word; }
+#cmd-result.error, #file-result.error { color: var(--error); }
+#cmd-result.ok, #file-result.ok { color: var(--primary); }
+
+.card-danger { border-color: #f8717144; background: var(--error-dim); }
+code { background: var(--surface-2); padding: 2px 6px; border-radius: 6px; font-size: 12.5px; }
