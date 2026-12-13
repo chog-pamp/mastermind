@@ -173,3 +173,24 @@ job):
 Setup note (Android): the ClipboardMonitor needs the one-time manual grant
 Settings → Accessibility → Mastermind → On ("Mastermind clipboard sync");
 the Clipboard card shows the live enable state and a deep-link button.
+
+## v1.6 (additive — Task 2.3: app_version in hello, clip history + WG peer REST)
+
+Fully backward compatible:
+
+- `hello` MAY carry `app_version` (string, ≤ 32 chars) — stored on the device
+  row and exposed by GET /devices. Old clients that omit it keep the previous
+  value / NULL; no behavioral change.
+- No new WS frames. New DEVICE-AUTH REST surfaces (cert identity, same as
+  /trust and /shares):
+  - GET /clips → `{clips:[{id, from_device, text, pinned, created_at}]}` — the
+    50 newest rows, pinned first, then created_at DESC. Pinned rows are immune
+    to the 50-unpinned prune (the v1.2 clip prune now keeps the 50 newest
+    UNPINNED rows; pinned rows survive indefinitely).
+  - POST /clips/:id/pin | /unpin, DELETE /clips/:id (any device-auth caller;
+    clip history is fleet data, not trust data).
+  - GET /wg/peers, DELETE /wg/peers/:id, POST /wg/peers {name, address?} —
+    can_enroll=1 gated (same requireEnroller pattern). GET never returns key
+    material (publicKey only); POST returns the NEW peer's config (private key
+    + PSK included) for the caller to relay. DELETE refuses peers whose address
+    belongs to an inventory device (devices.wg_ip) or the reserved 10.8.0.1.

@@ -151,6 +151,17 @@ function migrate008() {
 }
 migrate008();
 
+// Task 2.3 (v0.12.0): protocol v1.6 `app_version` on the device row + the
+// `pinned` flag on clip history (see migrations/009). Same pragma-check
+// pattern — the .sql documents shape, this is what runs at every boot.
+function migrate009() {
+  const devCols = new Set(db.pragma('table_info(devices)').map(c => c.name));
+  if (!devCols.has('app_version')) db.exec('ALTER TABLE devices ADD COLUMN app_version TEXT');
+  const clipCols = new Set(db.pragma('table_info(clip_history)').map(c => c.name));
+  if (!clipCols.has('pinned')) db.exec('ALTER TABLE clip_history ADD COLUMN pinned INTEGER DEFAULT 0');
+}
+migrate009();
+
 // Folder root for every share (created at boot above; gitignored).
 const SHARES_ROOT = join(ROOT, 'data', 'shares');
 
@@ -363,6 +374,14 @@ function onConnection(ws, cnDevice) {
 
       clearTimeout(helloTimer);
       deviceId = msg.device;
+      // v1.6 (Task 2.3, additive): hello MAY carry `app_version` — stored on
+      // the device row so /devices shows who runs what (old clients that omit
+      // it keep the previous value / NULL; fine by design).
+      if (typeof msg.app_version === 'string' &&
+          msg.app_version.length > 0 && msg.app_version.length <= 32) {
+        db.prepare('UPDATE devices SET app_version = ? WHERE id = ?')
+          .run(msg.app_version, deviceId);
+      }
       const old = sockets.get(deviceId);
       if (old && old !== ws) {
         app.log.warn({ device: deviceId }, 'duplicate device connection — newest wins, closing oldest');
@@ -490,8 +509,11 @@ function onConnection(ws, cnDevice) {
         const clipId = (typeof msg.id === 'string' && msg.id.length > 0) ? msg.id : randomUUID();
         db.prepare('INSERT INTO clip_history (id, from_device, text, created_at) VALUES (?, ?, ?, ?)')
           .run(clipId, deviceId, text, nowIso());
-        db.prepare(`DELETE FROM clip_history WHERE rowid NOT IN (
-          SELECT rowid FROM clip_history ORDER BY created_at DESC, rowid DESC LIMIT 50)`).run();
+        // Task 2.3: prune keeps the 50 newest UNPINNED rows — pinned rows are
+        // immune (a pinned clip survives every insert, indefinitely).
+        db.prepare(`DELETE FROM clip_history WHERE pinned = 0 AND rowid NOT IN (
+          SELECT rowid FROM clip_history WHERE pinned = 0
+          ORDER BY created_at DESC, rowid DESC LIMIT 50)`).run();
         app.log.info({ from: deviceId, len: text.length }, 'clip received — fanning out');
         const clipFrame = { type: 'clip', id: clipId, from: deviceId, text };
         for (const [dev, sws] of sockets) {
@@ -643,11 +665,15 @@ function execFileP(cmd, args) {
 // which is exactly the hub's vantage point. This IS the credential decision
 // recorded in the changelog: auto-create via the open loopback API, no manual
 // peer step for leo.
-async function wgCreatePeer(name) {
+// Task 2.3: `address` is optional — carried in the create body so a caller can
+// request a specific tunnel IP (wg-easy ignores it if unsupported) and the
+// ACTUAL assigned address is what the response reports.
+async function wgCreatePeer(name, address) {
+  const createBody = address ? { name, address } : { name };
   const post = await fetch(`${WGE_API}/api/wireguard/client`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ name }),
+    body: JSON.stringify(createBody),
   });
   if (!post.ok) throw new Error(`wg-easy create failed: HTTP ${post.status}`);
   const list = await (await fetch(`${WGE_API}/api/wireguard/client`)).json();
@@ -829,6 +855,125 @@ app.post('/enroll/:id/revoke', { preHandler: [deviceAuth, requireEnroller] }, as
   if (row.revoked) return { ok: true, already_revoked: true };
   killEnrollment(row, `revoked by ${req.device}`);
   return { ok: true };
+});
+
+// --- Task 2.3 (v0.12.0): WG peer management (can_enroll gated) ----------------
+// A read/control surface over the SAME wg-easy loopback API enroll already
+// uses. GET never returns key material (publicKey is public; the private key
+// and PSK exist only in the POST response, which returns a NEW peer's config
+// for the caller to relay — the same material /enroll hands to a QR bundle).
+// DELETE refuses any peer whose address belongs to an INVENTORY device
+// (devices.wg_ip) or the reserved hub address 10.8.0.1 — only orphan/legacy
+// peers are removable.
+
+// Inventory wg IPs + the reserved server address, as bare IPs.
+function guardedWgAddrs() {
+  const addrs = new Set(['10.8.0.1']);
+  for (const r of db.prepare(
+    "SELECT id, wg_ip FROM devices WHERE wg_ip IS NOT NULL AND wg_ip != ''").all()) {
+    addrs.add(String(r.wg_ip).split('/')[0]);
+  }
+  return addrs;
+}
+
+app.get('/wg/peers', { preHandler: [deviceAuth, requireEnroller] }, async () => {
+  const guarded = guardedWgAddrs();
+  const peers = (await (await fetch(`${WGE_API}/api/wireguard/client`)).json())
+    .map(c => {
+      const addr = c.address ? String(c.address).split('/')[0] : null;
+      return {
+        id: c.id,
+        name: c.name,
+        address: addr,
+        enabled: c.enabled === true,
+        lastHandshake: c.latestHandshakeAt ?? null,
+        publicKey: c.publicKey ?? null,
+        // Address NOT in the inventory/reserved set → an orphan/legacy peer.
+        removable: addr != null && !guarded.has(addr),
+      };
+    });
+  return { peers };
+});
+
+app.delete('/wg/peers/:id', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const list = await (await fetch(`${WGE_API}/api/wireguard/client`)).json();
+  const peer = list.find(p => String(p.id) === req.params.id);
+  if (!peer) return reply.code(404).send({ error: 'unknown peer' });
+  const addr = peer.address ? String(peer.address).split('/')[0] : null;
+  if (addr) {
+    const owner = db.prepare('SELECT id FROM devices WHERE wg_ip = ? OR wg_ip = ?')
+      .get(addr, `${addr}/32`);
+    if (owner) {
+      return reply.code(403).send(
+        { error: `peer ${addr} belongs to inventory device '${owner.id}' — not removable here` });
+    }
+    if (addr === '10.8.0.1') {
+      return reply.code(403).send({ error: `peer ${addr} is the reserved hub address` });
+    }
+  }
+  const res = await fetch(`${WGE_API}/api/wireguard/client/${peer.id}`, { method: 'DELETE' });
+  if (!res.ok) return reply.code(502).send({ error: `wg-easy delete failed: HTTP ${res.status}` });
+  app.log.info({ by: req.device, peer: peer.id, name: peer.name, address: addr }, 'wg peer deleted');
+  return { ok: true, id: peer.id, name: peer.name, address: addr };
+});
+
+app.post('/wg/peers', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const { name, address } = req.body || {};
+  if (typeof name !== 'string' || !/^[A-Za-z0-9_-]{2,32}$/.test(name)) {
+    return reply.code(400).send({ error: 'name must match [A-Za-z0-9_-]{2,32}' });
+  }
+  if (address !== undefined && typeof address !== 'string') {
+    return reply.code(400).send({ error: 'address must be a string' });
+  }
+  try {
+    const cfg = await wgCreatePeer(name, address);
+    app.log.info({ by: req.device, name, address: cfg.address }, 'wg peer created');
+    return reply.code(201).send({ ok: true, peer: cfg });
+  } catch (e) {
+    app.log.error({ err: e.message }, 'wg peer create failed');
+    return reply.code(502).send({ error: `wg peer create failed: ${e.message}` });
+  }
+});
+
+// --- Task 2.3 (v0.12.0): clip history API -------------------------------------
+// The clip_history table (Task 1.8) is now user-facing: 50 newest, pinned
+// first, with pin/unpin/delete. Every device sees the shared history (device
+// auth only — no can_enroll gate; it is the fleet's clipboard, not trust data).
+
+app.get('/clips', { preHandler: deviceAuth }, async () => ({
+  clips: db.prepare(
+    `SELECT id, from_device, text, pinned, created_at FROM clip_history
+     ORDER BY pinned DESC, created_at DESC, rowid DESC LIMIT 50`)
+    .all().map(r => ({ ...r, pinned: r.pinned === 1 })),
+}));
+
+function setClipPinned(id, pinned) {
+  const row = db.prepare('SELECT id FROM clip_history WHERE id = ?').get(id);
+  if (!row) return null;
+  db.prepare('UPDATE clip_history SET pinned = ? WHERE id = ?').run(pinned ? 1 : 0, id);
+  return { ok: true, id, pinned };
+}
+
+app.post('/clips/:id/pin', { preHandler: deviceAuth }, async (req, reply) => {
+  const res = setClipPinned(req.params.id, true);
+  if (!res) return reply.code(404).send({ error: 'unknown clip' });
+  app.log.info({ by: req.device, clip: req.params.id }, 'clip pinned');
+  return res;
+});
+
+app.post('/clips/:id/unpin', { preHandler: deviceAuth }, async (req, reply) => {
+  const res = setClipPinned(req.params.id, false);
+  if (!res) return reply.code(404).send({ error: 'unknown clip' });
+  app.log.info({ by: req.device, clip: req.params.id }, 'clip unpinned');
+  return res;
+});
+
+app.delete('/clips/:id', { preHandler: deviceAuth }, async (req, reply) => {
+  const row = db.prepare('SELECT id FROM clip_history WHERE id = ?').get(req.params.id);
+  if (!row) return reply.code(404).send({ error: 'unknown clip' });
+  db.prepare('DELETE FROM clip_history WHERE id = ?').run(req.params.id);
+  app.log.info({ by: req.device, clip: req.params.id }, 'clip deleted');
+  return { ok: true, id: req.params.id };
 });
 
 // --- Task 2.0a: trust admin endpoints ---------------------------------------

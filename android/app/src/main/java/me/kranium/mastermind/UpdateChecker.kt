@@ -36,6 +36,9 @@ object UpdateChecker {
     const val ACTION_START_DOWNLOAD = "me.kranium.mastermind.START_UPDATE"
     const val DOWNLOAD_FILENAME = "mastermind-update.apk"
     const val UPDATE_NOTIF_ID = 2 // NOTIF_ID (foreground) is 1
+    // Task 2.3 — 30 s foreground poll (while the app is OPEN); the 6 h
+    // background check in MastermindService is unchanged.
+    const val FOREGROUND_POLL_MS = 30_000L
 
     // Latest newer release, stored by whoever checked so the notification /
     // banner tap path can reach the APK URL without re-querying.
@@ -45,6 +48,76 @@ object UpdateChecker {
     private var downloadId = -1L
 
     data class UpdateInfo(val version: String, val apkUrl: String)
+
+    // Task 2.3 — 30s foreground poll state (ETag/If-None-Match): the stored
+    // ETag makes GitHub answer 304 without consuming rate-limit budget
+    // (conditional requests are explicitly free), and a 403/429 puts the
+    // caller on an exponential backoff the caller applies between polls.
+    @Volatile var lastEtag: String? = null
+    @Volatile var backoffMs: Long = 0L
+
+    fun pollIntervalMs(): Long = if (backoffMs > 0) backoffMs else FOREGROUND_POLL_MS
+
+    /** Max backoff after repeated 403/429: 15 minutes. */
+    fun rateLimited(): Unit {
+        backoffMs = if (backoffMs <= 0) 60_000L else (backoffMs * 2).coerceAtMost(15 * 60_000L)
+    }
+
+    /** A clean (200/304) response resets the backoff. */
+    fun rateCleared(): Unit {
+        backoffMs = 0L
+    }
+
+    data class CondResult(val info: UpdateInfo?, val notModified: Boolean, val rateLimited: Boolean)
+
+    /**
+     * Conditional release check: sends If-None-Match with the stored ETag;
+     * 304 → notModified (no body parse, no rate-limit cost on GitHub).
+     * 403/429 → rateLimited=true (caller backs off). Never throws.
+     */
+    fun checkLatestConditional(): CondResult = try {
+        val http = OkHttpClient.Builder()
+            .callTimeout(15_000, TimeUnit.MILLISECONDS)
+            .build()
+        val rb = Request.Builder()
+            .url("https://api.github.com/repos/$REPO/releases/latest")
+            .header("Accept", "application/vnd.github+json")
+        lastEtag?.let { rb.header("If-None-Match", it) }
+        http.newCall(rb.build()).execute().use { resp ->
+            when {
+                resp.code == 304 -> { rateCleared(); CondResult(null, true, false) }
+                resp.code == 403 || resp.code == 429 -> {
+                    rateLimited()
+                    CondResult(null, false, true)
+                }
+                !resp.isSuccessful -> CondResult(null, false, false)
+                else -> {
+                    rateCleared()
+                    resp.header("etag")?.let { lastEtag = it }
+                    CondResult(parseRelease(resp.body?.string() ?: ""), false, false)
+                }
+            }
+        }
+    } catch (e: Exception) {
+        CondResult(null, false, false)
+    }
+
+    /** Shared release-JSON → UpdateInfo parsing (also used by the conditional path). */
+    private fun parseRelease(body: String): UpdateInfo? = try {
+        val json = JSONObject(body)
+        var apkUrl: String? = null
+        val assets = json.optJSONArray("assets")
+        for (i in 0 until (assets?.length() ?: 0)) {
+            val a = assets!!.getJSONObject(i)
+            if (a.optString("name") == "app-release.apk") {
+                apkUrl = a.optString("browser_download_url")
+            }
+        }
+        val tag = json.optString("tag_name").trimStart('v', 'V')
+        if (tag.isNotEmpty() && apkUrl != null) UpdateInfo(tag, apkUrl) else null
+    } catch (e: Exception) {
+        null
+    }
 
     /** Latest release + its app-release.apk download URL, or null on any failure. */
     fun checkLatest(): UpdateInfo? = try {
@@ -57,18 +130,7 @@ object UpdateChecker {
             .build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
-            val body = resp.body?.string() ?: return null
-            val json = JSONObject(body)
-            var apkUrl: String? = null
-            val assets = json.optJSONArray("assets")
-            for (i in 0 until (assets?.length() ?: 0)) {
-                val a = assets!!.getJSONObject(i)
-                if (a.optString("name") == "app-release.apk") {
-                    apkUrl = a.optString("browser_download_url")
-                }
-            }
-            val tag = json.optString("tag_name").trimStart('v', 'V')
-            if (tag.isNotEmpty() && apkUrl != null) UpdateInfo(tag, apkUrl) else null
+            parseRelease(resp.body?.string() ?: return null)
         }
     } catch (e: Exception) {
         null

@@ -56,6 +56,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -71,6 +73,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +89,10 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 // Task 2.0b helpers — humanized file size + share-relative path joins.
 private fun humanSize(b: Long): String = when {
@@ -98,16 +105,34 @@ private fun humanSize(b: Long): String = when {
 private fun joinPath(base: String, name: String): String =
     if (base.isEmpty()) name else "$base/$name"
 
-// --- Task 2.1 UI redesign ----------------------------------------------------
-// Operate-mode redesign of the control console. LOGIC IS UNCHANGED: every state
-// variable, worker thread, dialog and protocol call below is the v0.8.0 code
-// path — only presentation was reorganized:
-//   1. compact CONNECTION header (app name, live status chip, device id)
-//   2. action zones as distinct cards: Fleet, Clipboard, Rig commands, Files
-//   3. visually separated ADMIN zone (Trust + Enroll + Join + Connection setup)
-// Material 3 colorScheme tokens throughout, dynamic color on API 31+,
-// loading/empty/error states per async section, 48dp touch targets, haptics on
-// command fire + copy, danger-styled destructive actions, AnimatedVisibility.
+// Task 2.3 — humanized relative age for ISO timestamps (WG handshakes, clip
+// history). Parse failure → the raw string (never crash over cosmetics).
+private val ISO_PARSE = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
+    timeZone = TimeZone.getTimeZone("UTC")
+}
+
+private fun relativeAge(iso: String?): String {
+    if (iso.isNullOrBlank()) return "never"
+    val ms = try { ISO_PARSE.parse(iso)?.time } catch (_: Exception) { null } ?: return iso
+    val secs = (System.currentTimeMillis() - ms) / 1000
+    return when {
+        secs < 90 -> "just now"
+        secs < 3600 -> "${secs / 60} min ago"
+        secs < 86400 -> "${secs / 3600} h ago"
+        else -> "${secs / 86400} d ago"
+    }
+}
+
+// --- Task 2.1/2.3 UI ----------------------------------------------------------
+// v0.9.0 redesigned the console into a single scroll; v0.12.0 (Task 2.3)
+// restructures it into a bottom pill navigation with five pages — HOME
+// (connection + status + Actions), PEERS (fleet + WG peer management), FILES,
+// CLIPBOARD (latest entry + history with copy/pin/delete, no Push button —
+// auto-sync covers pushing), SETTINGS (Trust, Onboarding, Connection setup,
+// auto-sync toggle, caps). LOGIC IS UNCHANGED: every state variable, worker
+// thread, dialog and protocol call is the existing code path, reorganized.
+// All state lives in ConfigScreen (never leaves composition), so tab switches
+// preserve it (toggles, expanded sections, file navigation).
 
 private enum class ConnState { ONLINE, CONNECTING, RECONNECTING, STOPPED }
 
@@ -281,6 +306,45 @@ private fun EmptyRow(label: String) {
     )
 }
 
+// --- Task 2.3 — bottom pill navigation ----------------------------------------
+// Material3 NavigationBar styled as a floating pill (32dp rounded clip,
+// surfaceVariant tint). Pages: HOME / PEERS / FILES / CLIPBOARD / SETTINGS.
+private enum class NavTab(val label: String, val glyph: String) {
+    HOME("Home", "⌂"),
+    PEERS("Peers", "⇉"),
+    FILES("Files", "▤"),
+    CLIPBOARD("Clips", "⧉"),
+    SETTINGS("Settings", "⚙")
+}
+
+@Composable
+private fun BottomPillNav(selected: NavTab, onSelect: (NavTab) -> Unit) {
+    NavigationBar(
+        modifier = Modifier
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(32.dp)),
+        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        tonalElevation = 0.dp
+    ) {
+        for (t in NavTab.entries) {
+            NavigationBarItem(
+                selected = t == selected,
+                onClick = { onSelect(t) },
+                icon = {
+                    Text(
+                        t.glyph,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (t == selected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                label = { Text(t.label, style = MaterialTheme.typography.labelSmall) },
+                alwaysShowLabel = true
+            )
+        }
+    }
+}
+
 // Mastermind Android client — config screen (Task 1.4b).
 // Hub URL + device id, persisted via ConfigStore (SharedPreferences); the
 // foreground WS service is started/stopped from here.
@@ -294,8 +358,15 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) {
             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        // Task 2.3 — auto-connect on app start: a saved config starts the
+        // foreground WS service immediately (no "Save & connect" tap needed).
+        // Respects existing config only — a fresh install (nothing saved)
+        // waits for Connection setup, exactly as before.
+        if (ConfigStore.hasConfig(this)) {
+            startForegroundService(Intent(this, MastermindService::class.java))
+        }
         // Task 2.0b share-sheet target: ACTION_SEND with EXTRA_STREAM (the
-        // manifest advertises application/*) → hand the Uri to the Files card
+        // manifest advertises application/*) → hand the Uri to the Files page
         // dialog, which picks a destination share and uploads it.
         val incoming: Uri? = if (intent?.action == Intent.ACTION_SEND) {
             @Suppress("DEPRECATION")
@@ -304,8 +375,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             MastermindTheme {
                 // Task 2.2 insets fix: safeDrawing padding at the root so
-                // content no longer draws under the status bar (the clipped
-                // "Enrollment authority" header) or the gesture/nav bars.
+                // content no longer draws under the status bar or the
+                // gesture/nav bars (the pill nav sits inside it too).
                 Surface(
                     modifier = Modifier
                         .fillMaxSize()
@@ -332,6 +403,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
 
     // Task 2.2 — Clipboard auto-sync: the toggle lives in ConfigStore; the
     // accessibility-service enable state is polled live alongside status.
+    // v0.12.0: the toggle moved to the SETTINGS page.
     var autoSync by remember { mutableStateOf(ConfigStore.clipboardAutoSync(ctx)) }
     var a11yOn by remember { mutableStateOf(ClipboardMonitor.isEnabled(ctx)) }
 
@@ -356,7 +428,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var trust by remember { mutableStateOf<Trust.State?>(null) }
     var trustMsg by remember { mutableStateOf<String?>(null) }
     var hasLocalPin by remember { mutableStateOf(ConfigStore.hasLocalPin(ctx)) }
-    // Destructive-preset PIN prompt (Rig commands section).
+    // Destructive-preset PIN prompt (Actions section).
     var pinFor by remember { mutableStateOf<PresetInfo?>(null) }
     var pinEntry by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
@@ -368,7 +440,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     // THIS interface; desktop/other UIs render the same endpoint.
     var fleet by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
 
-    // Task 2.0b — Files card state: shares list (null = loading), open share
+    // Task 2.0b — Files page state: shares list (null = loading), open share
     // + cwd + entries, busy/message lines. Share-sheet incoming Uri (if any)
     // seeds the destination-share dialog on first open.
     var shares by remember { mutableStateOf<List<Shares.ShareInfo>?>(null) }
@@ -468,12 +540,69 @@ fun ConfigScreen(incomingUri: Uri? = null) {
         }.start()
     }
 
+    // Task 2.3 — WG peer management state (can_enroll gated: only fetched for
+    // enroller devices). Removable = orphan/legacy peers (the hub refuses
+    // inventory-mapped + reserved addresses anyway; the flag drives the UI).
+    var wgPeers by remember { mutableStateOf<List<Wg.Peer>?>(null) }
+    var wgMsg by remember { mutableStateOf<String?>(null) }
+    var wgConfirm by remember { mutableStateOf<Wg.Peer?>(null) }
+    fun refreshWgPeers() {
+        Thread {
+            wgPeers = try { Wg.list(ctx) } catch (e: Exception) { null }
+        }.start()
+    }
+
+    fun removeWgPeer(p: Wg.Peer) {
+        wgConfirm = null
+        wgMsg = "removing ${p.name}…"
+        Thread {
+            wgMsg = Wg.delete(ctx, p.id) ?: "removed ${p.name}"
+            refreshWgPeers()
+        }.start()
+    }
+
+    // Task 2.3 — clip history state: the 50-row window with per-entry
+    // Copy/Pin/Delete. `showClipHistory` opens the full-screen history view.
+    var clips by remember { mutableStateOf<List<Clips.Clip>?>(null) }
+    var clipsMsg by remember { mutableStateOf<String?>(null) }
+    var showClipHistory by remember { mutableStateOf(false) }
+    fun refreshClips() {
+        Thread {
+            clips = try { Clips.list(ctx) } catch (e: Exception) { null }
+        }.start()
+    }
+
+    fun setClipPinned(c: Clips.Clip, pin: Boolean) {
+        clipsMsg = if (pin) "pinning…" else "unpinning…"
+        Thread {
+            clipsMsg = Clips.setPinned(ctx, c.id, pin)
+                ?: (if (pin) "pinned" else "unpinned")
+            refreshClips()
+        }.start()
+    }
+
+    fun deleteClip(c: Clips.Clip) {
+        clipsMsg = "deleting…"
+        Thread {
+            clipsMsg = Clips.delete(ctx, c.id) ?: "deleted"
+            refreshClips()
+        }.start()
+    }
+
+    fun copyClip(text: String) {
+        val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cb.setPrimaryClip(ClipData.newPlainText("mastermind", text))
+        Toast.makeText(ctx, "copied ${text.length} chars", Toast.LENGTH_SHORT).show()
+    }
+
     fun refreshTrust() {
         Thread {
             try {
                 val s = Trust.get(ctx)
                 canEnroll = s != null
                 trust = s
+                // Task 2.3: enroller devices get the WG peer list too.
+                if (s != null && wgPeers == null) refreshWgPeers()
             } catch (e: Exception) {
                 trustMsg = "trust fetch failed: ${e.message}"
             }
@@ -482,7 +611,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
 
     // Fetch the trust state once on open: a 403 (this device is not an
     // enroller) is itself the signal that hides the Trust section + Enroll.
-    LaunchedEffect(Unit) { refreshTrust(); refreshShares() }
+    LaunchedEffect(Unit) { refreshTrust(); refreshShares(); refreshClips() }
 
     // Follow the service status + live caps while the screen is open; every
     // ~15s also refresh the Fleet card's /devices snapshot (cheap: one REST
@@ -502,13 +631,26 @@ fun ConfigScreen(incomingUri: Uri? = null) {
         }
     }
 
-    // Task 1.4b3 — release check on open; also registers the receiver that
-    // turns "download finished" into the system install prompt.
+    // Task 1.4b3 / Task 2.3 — release check on open, then a 30 s foreground
+    // poll while the app is OPEN. The poll uses an ETag/If-None-Match
+    // conditional request (304s do not count against GitHub rate limits);
+    // 403/429 backs off exponentially up to 15 min. The 6 h background check
+    // in MastermindService keeps running as before. The receiver turns
+    // "download finished" into the system install prompt.
     LaunchedEffect(Unit) {
         UpdateChecker.registerReceiver(ctx)
         val info = UpdateChecker.checkLatest()
         if (info != null && UpdateChecker.isNewer(info.version, UpdateChecker.installedVersion(ctx))) {
             update = info
+        }
+        while (true) {
+            delay(UpdateChecker.pollIntervalMs())
+            val r = UpdateChecker.checkLatestConditional()
+            if (r.info != null &&
+                UpdateChecker.isNewer(r.info.version, UpdateChecker.installedVersion(ctx))
+            ) {
+                update = r.info
+            }
         }
     }
 
@@ -518,843 +660,164 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     val haptics = LocalHapticFeedback.current
     val buzz = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
 
-    // Presentation-only UI state (expand/collapse).
+    // Presentation-only UI state (expand/collapse + selected tab). All of it
+    // lives HERE (never leaves composition) so tab switches preserve it.
+    var selectedTab by rememberSaveable { mutableStateOf(NavTab.HOME) }
     var setupOpen by remember { mutableStateOf(hubUrl.isBlank() || deviceId.isBlank()) }
     var trustOpen by remember { mutableStateOf(true) }
     var matrixOpen by remember { mutableStateOf(true) }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 32.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // --- (1) CONNECTION header: always-visible context ----------------
-            item(key = "connection") {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text(
-                            "Mastermind",
-                            style = MaterialTheme.typography.headlineSmall,
-                            modifier = Modifier.weight(1f)
-                        )
-                        // Live status chip: colored dot + humanized state label.
-                        Card(
-                            shape = RoundedCornerShape(999.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                            )
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                StatusDot(
-                                    color = when (conn) {
-                                        ConnState.ONLINE -> StateOnline
-                                        ConnState.CONNECTING -> MaterialTheme.colorScheme.primary
-                                        ConnState.RECONNECTING -> StateReconnecting
-                                        ConnState.STOPPED -> StateStopped
-                                    },
-                                    pulsing = conn == ConnState.CONNECTING || conn == ConnState.RECONNECTING
-                                )
-                                Text(
-                                    when (conn) {
-                                        ConnState.ONLINE -> "online"
-                                        ConnState.CONNECTING -> "connecting"
-                                        ConnState.RECONNECTING -> "reconnecting"
-                                        ConnState.STOPPED -> "stopped"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        "device: ${deviceId.ifBlank { "not set" }}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+        Column(modifier = Modifier.fillMaxSize()) {
+            // --- page content (selected tab; state preserved across switches)
+            Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                when (selectedTab) {
+                    NavTab.HOME -> HomePage(
+                        ctx = ctx,
+                        deviceId = deviceId,
+                        status = status,
+                        conn = conn,
+                        update = update,
+                        presets = presets,
+                        upResult = upResult,
+                        connected = connected,
+                        buzz = buzz,
+                        onPinFor = { p -> pinFor = p; pinEntry = ""; pinError = null },
+                        onSendCmdUp = { p -> MastermindService.instance?.sendCmdUp("rig", p.name) == true }
                     )
-                    // Raw service status (carries the error detail while
-                    // reconnecting) — the humanized chip shows the state,
-                    // this line keeps the exact service message.
-                    Text(
-                        status,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    NavTab.PEERS -> PeersPage(
+                        fleet = fleet,
+                        connected = connected,
+                        canEnroll = canEnroll,
+                        wgPeers = wgPeers,
+                        wgMsg = wgMsg,
+                        onRefreshWg = { refreshWgPeers() },
+                        onConfirmRemove = { p -> wgConfirm = p }
+                    )
+                    NavTab.FILES -> FilesPage(
+                        shares = shares,
+                        filesShare = filesShare,
+                        filesPath = filesPath,
+                        filesList = filesList,
+                        filesBusy = filesBusy,
+                        filesMsg = filesMsg,
+                        onBack = { filesShare = null; filesMsg = null },
+                        onOpen = { openShare(it) },
+                        onUp = { filesPath = filesPath.substringBeforeLast('/'); loadFiles() },
+                        onInto = { filesPath = joinPath(filesPath, it); loadFiles() },
+                        onRefresh = { filesMsg = null; loadFiles() },
+                        onUpload = { pickUpload.launch(arrayOf("*/*")) },
+                        onDownload = { downloadFile(it) },
+                        onDeleteFile = { deleteFile(it) }
+                    )
+                    NavTab.CLIPBOARD -> ClipboardPage(
+                        clip = fleetClip,
+                        onCopy = { copyClip(it); buzz() },
+                        onOpenHistory = {
+                            showClipHistory = true
+                            clipsMsg = null
+                            refreshClips()
+                        }
+                    )
+                    NavTab.SETTINGS -> SettingsPage(
+                        ctx = ctx,
+                        hubUrl = hubUrl,
+                        deviceId = deviceId,
+                        ready = ready,
+                        canEnroll = canEnroll,
+                        trust = trust,
+                        trustMsg = trustMsg,
+                        trustOpen = trustOpen,
+                        matrixOpen = matrixOpen,
+                        hasLocalPin = hasLocalPin,
+                        autoSync = autoSync,
+                        a11yOn = a11yOn,
+                        caps = caps,
+                        setupOpen = setupOpen,
+                        onToggleSetup = { setupOpen = !setupOpen },
+                        onHubUrl = { hubUrl = it },
+                        onDeviceId = { deviceId = it },
+                        onSaveConnect = {
+                            ConfigStore.save(ctx, ClientConfig(hubUrl, deviceId))
+                            Toast.makeText(ctx, "config saved", Toast.LENGTH_SHORT).show()
+                            ctx.startForegroundService(Intent(ctx, MastermindService::class.java))
+                        },
+                        onDisconnect = {
+                            ctx.stopService(Intent(ctx, MastermindService::class.java))
+                            status = "stopped"
+                        },
+                        onTrustOpen = { trustOpen = !trustOpen },
+                        onMatrixOpen = { matrixOpen = !matrixOpen },
+                        onEnrollFlag = { dev, allow ->
+                            trustMsg = null
+                            Thread {
+                                trustMsg = Trust.setEnrollFlag(ctx, dev, allow)
+                                refreshTrust()
+                            }.start()
+                        },
+                        onDeny = { source, target, deny ->
+                            trustMsg = null
+                            Thread {
+                                trustMsg = Trust.setDeny(ctx, source, target, deny)
+                                refreshTrust()
+                            }.start()
+                        },
+                        onClearPin = {
+                            Thread {
+                                trustMsg = Trust.clearPin(ctx, deviceId)
+                                ConfigStore.clearLocalPin(ctx)
+                                hasLocalPin = false
+                                refreshTrust()
+                            }.start()
+                        },
+                        onSetPin = { showPinSet = true; pinSetEntry = "" },
+                        onShowEnroll = { showEnroll = true; enrollQr = null; enrollMsg = null },
+                        onShowJoin = { showJoin = true; joinMsg = null },
+                        onAutoSync = { on ->
+                            ConfigStore.setClipboardAutoSync(ctx, on)
+                            autoSync = on
+                            if (on && !ClipboardMonitor.isEnabled(ctx)) {
+                                Toast.makeText(
+                                    ctx,
+                                    "Enable Mastermind in Accessibility",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        },
+                        onOpenA11y = {
+                            try {
+                                ctx.startActivity(
+                                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            } catch (_: Exception) {
+                                Toast.makeText(ctx, "no accessibility settings screen", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onRefreshTrust = { refreshTrust() }
+                    )
+                }
+
+                // --- clip history overlay (full-screen, above the page) ----
+                if (showClipHistory) {
+                    ClipHistoryOverlay(
+                        clips = clips,
+                        msg = clipsMsg,
+                        onBack = { showClipHistory = false },
+                        onCopy = { copyClip(it) },
+                        onPin = { setClipPinned(it, true) },
+                        onUnpin = { setClipPinned(it, false) },
+                        onDelete = { deleteClip(it) },
+                        onRefresh = { clipsMsg = null; refreshClips() }
                     )
                 }
             }
 
-            // Update banner — actionable, sits directly under the header.
-            update?.let { info ->
-                item(key = "update") {
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    "Update available: v${info.version}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                                Text(
-                                    "installed: v${UpdateChecker.installedVersion(ctx)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            }
-                            FilledTonalButton(onClick = {
-                                UpdateChecker.latest = info
-                                UpdateChecker.startDownload(ctx, info.apkUrl)
-                                Toast.makeText(ctx, "downloading update…", Toast.LENGTH_SHORT).show()
-                            }) { Text("Install") }
-                        }
-                    }
-                }
-            }
-
-            // --- (2a) FLEET --------------------------------------------------
-            item(key = "fleet") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionHeader("Fleet")
-                    SectionCard {
-                        if (fleet.isEmpty()) {
-                            EmptyRow(
-                                if (connected) "No devices seen yet — the fleet refreshes every ~15s."
-                                else "No fleet yet — connect to the hub to see devices."
-                            )
-                        }
-                        for (d in fleet) {
-                            val online = d.optInt("online") == 1
-                            val batt = d.optInt("battery", -1)
-                            val charging = d.optBoolean("charging", false)
-                            val wg = if (d.has("wg_reachable") && !d.isNull("wg_reachable"))
-                                d.optInt("wg_reachable") else null
-                            Row(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                StatusDot(
-                                    color = if (online) StateOnline else StateStopped,
-                                    pulsing = false
-                                )
-                                Text(
-                                    d.optString("id"),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (wg != null) {
-                                    Text(
-                                        if (wg == 1) "wg ✓" else "wg ✕",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (wg == 1) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.error
-                                    )
-                                }
-                                // "online · 87% · charging" — one readable line.
-                                val line = buildString {
-                                    append(if (online) "online" else "offline")
-                                    if (batt in 0..100) {
-                                        append(" · ").append(batt).append('%')
-                                        if (charging) append(" · charging")
-                                    }
-                                }
-                                Text(
-                                    line,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // --- (2b) CLIPBOARD ----------------------------------------------
-            item(key = "clipboard") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionHeader("Clipboard")
-                    SectionCard {
-                        val clip = fleetClip
-                        if (clip != null) {
-                            Text(
-                                "from ${clip.from}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                clip.text.take(500),
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 6,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            FilledTonalButton(onClick = {
-                                buzz()
-                                val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cb.setPrimaryClip(ClipData.newPlainText("mastermind", clip.text))
-                                Toast.makeText(ctx, "copied ${clip.text.length} chars", Toast.LENGTH_SHORT).show()
-                            }) { Text("Copy") }
-                        } else {
-                            EmptyRow("No fleet clipboard yet — push one from any device.")
-                        }
-                        HorizontalDivider(
-                            thickness = 1.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-                        Button(
-                            enabled = connected,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val text = cb.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
-                                if (text.isEmpty()) {
-                                    Toast.makeText(ctx, "my clipboard is empty", Toast.LENGTH_SHORT).show()
-                                } else if (MastermindService.instance?.sendClip(text) == true) {
-                                    buzz()
-                                    Toast.makeText(ctx, "pushed ${text.length} chars to the fleet", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        ) {
-                            Text("Push clipboard")
-                        }
-                        // Task 2.2 — Clipboard auto-sync: opt-in toggle driving
-                        // the ClipboardMonitor accessibility service (2 s poll
-                        // → push only while the WS is online). The manual Push
-                        // button above stays unconditional.
-                        HorizontalDivider(
-                            thickness = 1.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "Clipboard auto-sync",
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                                Text(
-                                    if (a11yOn) "accessibility service: enabled"
-                                    else "accessibility service: not enabled",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = autoSync,
-                                onCheckedChange = { on ->
-                                    ConfigStore.setClipboardAutoSync(ctx, on)
-                                    autoSync = on
-                                    if (on && !ClipboardMonitor.isEnabled(ctx)) {
-                                        Toast.makeText(
-                                            ctx,
-                                            "Enable Mastermind in Accessibility",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    }
-                                }
-                            )
-                        }
-                        if (autoSync && !a11yOn) {
-                            Text(
-                                "Background clipboard reading needs the accessibility service — enable Mastermind in Settings → Accessibility.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            OutlinedButton(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                onClick = {
-                                    try {
-                                        ctx.startActivity(
-                                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        )
-                                    } catch (_: Exception) {
-                                        Toast.makeText(ctx, "no accessibility settings screen", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            ) { Text("Open accessibility settings") }
-                        }
-                    }
-                }
-            }
-
-            // --- (2c) RIG COMMANDS -------------------------------------------
-            item(key = "rig") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionHeader("Rig commands")
-                    SectionCard {
-                        if (presets.isEmpty()) {
-                            EmptyRow("No commands yet — the hub pushes the catalog after connect.")
-                        }
-                        // Task 2.1 — preset shell commands on other devices (hub
-                        // pushes the catalog after hello; tapping sends cmd_up,
-                        // result arrives as ack_up). v1.3 (Task 2.0a):
-                        // DESTRUCTIVE presets (⚠) ask for the local PIN first —
-                        // the typed PIN is checked against the locally stored
-                        // hash and then rides inside the cmd_up payload for the
-                        // hub's target-side check.
-                        for (p in presets) {
-                            OutlinedButton(
-                                onClick = {
-                                    if (p.destructive && ConfigStore.hasLocalPin(ctx)) {
-                                        pinFor = p; pinEntry = ""; pinError = null
-                                    } else if (MastermindService.instance?.sendCmdUp("rig", p.name) != true) {
-                                        Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        buzz()
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                colors = if (p.destructive) ButtonDefaults.outlinedButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error
-                                ) else ButtonDefaults.outlinedButtonColors()
-                            ) {
-                                Text(if (p.destructive) "⚠ ${p.label}" else p.label)
-                            }
-                        }
-                        upResult?.let {
-                            Text(
-                                it,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
-                }
-            }
-
-            // --- (2d) FILES ---------------------------------------------------
-            item(key = "files") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionHeader("Files")
-                    SectionCard {
-                        // Task 2.0b — hub-hosted folders drive. Rows are ≥48dp
-                        // touch targets; file rows show name + humanized size.
-                        val sh = shares
-                        when {
-                            sh == null -> LoadingRow("loading shares…")
-                            filesShare == null && sh.isEmpty() -> EmptyRow(
-                                "No shares yet — an enroller device can create one (POST /shares) and grant you access."
-                            )
-                            else -> {
-                                filesBusy?.let { LoadingRow(it) }
-                                filesMsg?.let {
-                                    Text(
-                                        it,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                }
-                                // Share list (collapses when a share is opened).
-                                AnimatedVisibility(
-                                    visible = filesShare == null,
-                                    enter = fadeIn(),
-                                    exit = fadeOut()
-                                ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        for (share in sh) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .heightIn(min = 48.dp)
-                                                    .clickable(enabled = share.rw != null) { openShare(share) },
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    "▸",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
-                                                Text(
-                                                    share.name,
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    modifier = Modifier.weight(1f),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    share.rw ?: "no access",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                // Folder navigation (expands when a share is opened).
-                                val s = filesShare
-                                AnimatedVisibility(
-                                    visible = s != null,
-                                    enter = expandVertically() + fadeIn(),
-                                    exit = shrinkVertically() + fadeOut()
-                                ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        val share = s ?: return@Column
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            OutlinedButton(
-                                                modifier = Modifier.heightIn(min = 48.dp),
-                                                onClick = { filesShare = null; filesMsg = null }
-                                            ) { Text("Back") }
-                                            Text(
-                                                "${share.name}/${filesPath}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            OutlinedButton(
-                                                modifier = Modifier.heightIn(min = 48.dp),
-                                                onClick = { filesMsg = null; loadFiles() }
-                                            ) { Text("Refresh") }
-                                            if (share.rw == "rw") {
-                                                OutlinedButton(
-                                                    modifier = Modifier.heightIn(min = 48.dp),
-                                                    onClick = { pickUpload.launch(arrayOf("*/*")) }
-                                                ) { Text("Upload") }
-                                            }
-                                        }
-                                        val fl = filesList
-                                        when {
-                                            fl == null -> LoadingRow(
-                                                "listing ${if (filesPath.isEmpty()) "/" else filesPath}…"
-                                            )
-                                            fl.isEmpty() -> EmptyRow("Empty folder.")
-                                            else -> {
-                                                if (filesPath.isNotEmpty()) {
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                                            .clickable {
-                                                                filesPath = filesPath.substringBeforeLast('/')
-                                                                loadFiles()
-                                                            },
-                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                        verticalAlignment = Alignment.CenterVertically
-                                                    ) {
-                                                        Text(
-                                                            "◂",
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = MaterialTheme.colorScheme.primary
-                                                        )
-                                                        Text("..", modifier = Modifier.weight(1f))
-                                                    }
-                                                }
-                                                for (e in fl) {
-                                                    if (e.isDir) {
-                                                        Row(
-                                                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                                                .clickable {
-                                                                    filesPath = joinPath(filesPath, e.name)
-                                                                    loadFiles()
-                                                                },
-                                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            Text(
-                                                                "▸",
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                                color = MaterialTheme.colorScheme.primary
-                                                            )
-                                                            Text(
-                                                                e.name,
-                                                                style = MaterialTheme.typography.bodyLarge,
-                                                                modifier = Modifier.weight(1f),
-                                                                maxLines = 1,
-                                                                overflow = TextOverflow.Ellipsis
-                                                            )
-                                                            Text(
-                                                                humanSize(e.size),
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                            )
-                                                        }
-                                                    } else {
-                                                        Row(
-                                                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            Text(
-                                                                "•",
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                            )
-                                                            Column(
-                                                                Modifier.weight(1f),
-                                                                verticalArrangement = Arrangement.spacedBy(0.dp)
-                                                            ) {
-                                                                Text(
-                                                                    e.name,
-                                                                    style = MaterialTheme.typography.bodyMedium,
-                                                                    maxLines = 1,
-                                                                    overflow = TextOverflow.Ellipsis
-                                                                )
-                                                                Text(
-                                                                    humanSize(e.size),
-                                                                    style = MaterialTheme.typography.bodySmall,
-                                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                                )
-                                                            }
-                                                            TextButton(
-                                                                modifier = Modifier.heightIn(min = 48.dp),
-                                                                onClick = { downloadFile(e) }
-                                                            ) { Text("Download") }
-                                                            if (share.rw == "rw") {
-                                                                // Destructive: error-toned, never
-                                                                // next to the primary action.
-                                                                TextButton(
-                                                                    modifier = Modifier.heightIn(min = 48.dp),
-                                                                    onClick = { deleteFile(e) },
-                                                                    colors = ButtonDefaults.textButtonColors(
-                                                                        contentColor = MaterialTheme.colorScheme.error
-                                                                    )
-                                                                ) { Text("Delete") }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // --- (3) ADMIN zone: separated power tools ------------------------
-            item(key = "admin") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        HorizontalDivider(Modifier.weight(1f), thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                        Text(
-                            "ADMIN",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            letterSpacing = 2.sp
-                        )
-                        HorizontalDivider(Modifier.weight(1f), thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                    }
-                    SectionCard(admin = true) {
-                        // Trust: visible ONLY for can_enroll=1 devices (GET
-                        // /trust 403s for everyone else). Enrollment-authority
-                        // toggles, the local device's per-target control
-                        // matrix, and the local PIN.
-                        Text(
-                            "Device trust",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        when {
-                            canEnroll == null -> LoadingRow("checking trust…")
-                            canEnroll == false -> EmptyRow(
-                                "This device has no enrollment authority — nothing to manage."
-                            )
-                        }
-                        val t = trust
-                        if (canEnroll == true && t != null) {
-                            // Expandable: enrollment authority (who may mint certs).
-                            Row(
-                                modifier = Modifier.fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .clickable { trustOpen = !trustOpen },
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "Enrollment authority",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    if (trustOpen) "▾" else "▸",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            AnimatedVisibility(
-                                visible = trustOpen,
-                                enter = expandVertically() + fadeIn(),
-                                exit = shrinkVertically() + fadeOut()
-                            ) {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    for (d in t.devices) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                d.id + (if (d.hasPin) "  🔒" else ""),
-                                                modifier = Modifier.weight(1f),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Switch(
-                                                checked = d.canEnroll,
-                                                onCheckedChange = { allow ->
-                                                    trustMsg = null
-                                                    Thread {
-                                                        trustMsg = Trust.setEnrollFlag(ctx, d.id, allow)
-                                                        refreshTrust()
-                                                    }.start()
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            // Expandable: this device's control matrix.
-                            Row(
-                                modifier = Modifier.fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .clickable { matrixOpen = !matrixOpen },
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "My control matrix (denied targets for $deviceId)",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 2
-                                )
-                                Text(
-                                    if (matrixOpen) "▾" else "▸",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            AnimatedVisibility(
-                                visible = matrixOpen,
-                                enter = expandVertically() + fadeIn(),
-                                exit = shrinkVertically() + fadeOut()
-                            ) {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    for (other in t.devices.filter { it.id != deviceId }) {
-                                        val denied = deviceId in t.denials.mapNotNull { p ->
-                                            if (p.first == deviceId) p.second else null
-                                        }
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                other.id,
-                                                modifier = Modifier.weight(1f),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Switch(
-                                                checked = denied,
-                                                onCheckedChange = { deny ->
-                                                    trustMsg = null
-                                                    Thread {
-                                                        trustMsg = Trust.setDeny(ctx, deviceId, other.id, deny)
-                                                        refreshTrust()
-                                                    }.start()
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            trustMsg?.let {
-                                Text(
-                                    it,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            // Local destructive PIN: stored hashed on-device AND
-                            // on the hub (gates destructive presets aimed at
-                            // THIS device too).
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                OutlinedButton(
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                    onClick = { showPinSet = true; pinSetEntry = "" }
-                                ) { Text(if (hasLocalPin) "Change PIN" else "Set PIN") }
-                                if (hasLocalPin) {
-                                    OutlinedButton(
-                                        modifier = Modifier.heightIn(min = 48.dp),
-                                        colors = ButtonDefaults.outlinedButtonColors(
-                                            contentColor = MaterialTheme.colorScheme.error
-                                        ),
-                                        onClick = {
-                                            Thread {
-                                                trustMsg = Trust.clearPin(ctx, deviceId)
-                                                ConfigStore.clearLocalPin(ctx)
-                                                hasLocalPin = false
-                                                refreshTrust()
-                                            }.start()
-                                        }
-                                    ) { Text("Clear PIN") }
-                                }
-                            }
-                        }
-
-                        HorizontalDivider(
-                            thickness = 1.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-
-                        // Onboarding: authorize a new device (shows the QR) or
-                        // join from a new device (paste the bundle). v0.7.0
-                        // (Task 2.0a): the Enroll button is GATED on enrollment
-                        // authority — hidden entirely when GET /trust answered
-                        // 403 for this device (can_enroll=0), so a non-enroller
-                        // phone never mints certs.
-                        Text(
-                            "Onboarding",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            if (canEnroll != false) {
-                                OutlinedButton(
-                                    enabled = ready && canEnroll != false,
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                    onClick = { showEnroll = true; enrollQr = null; enrollMsg = null }
-                                ) { Text("Enroll new device") }
-                            }
-                            OutlinedButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                onClick = { showJoin = true; joinMsg = null }
-                            ) { Text("Join via QR") }
-                        }
-                        enrollMsg?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth())
-                        }
-                        joinMsg?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth())
-                        }
-
-                        HorizontalDivider(
-                            thickness = 1.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-
-                        // Connection setup: hub URL + device id + connect.
-                        // Collapsed by default once configured; auto-opened for
-                        // a fresh install (no config yet).
-                        Row(
-                            modifier = Modifier.fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clickable { setupOpen = !setupOpen },
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "Connection setup",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    if (ready) "${ConfigStore.load(ctx).hubUrl}" else "not configured",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Text(
-                                if (setupOpen) "▾" else "▸",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        AnimatedVisibility(
-                            visible = setupOpen,
-                            enter = expandVertically() + fadeIn(),
-                            exit = shrinkVertically() + fadeOut()
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                OutlinedTextField(
-                                    value = hubUrl,
-                                    onValueChange = { hubUrl = it },
-                                    label = { Text("Hub URL (ws://host:port/ws)") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                OutlinedTextField(
-                                    value = deviceId,
-                                    onValueChange = { deviceId = it },
-                                    label = { Text("Device ID") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Button(
-                                        enabled = ready,
-                                        onClick = {
-                                            ConfigStore.save(ctx, ClientConfig(hubUrl, deviceId))
-                                            Toast.makeText(ctx, "config saved", Toast.LENGTH_SHORT).show()
-                                            ctx.startForegroundService(Intent(ctx, MastermindService::class.java))
-                                        }
-                                    ) {
-                                        Text("Save & connect")
-                                    }
-                                    // Destructive: error-toned, separated from
-                                    // the primary connect action.
-                                    OutlinedButton(
-                                        colors = ButtonDefaults.outlinedButtonColors(
-                                            contentColor = MaterialTheme.colorScheme.error
-                                        ),
-                                        onClick = {
-                                            ctx.stopService(Intent(ctx, MastermindService::class.java))
-                                            status = "stopped"
-                                        }
-                                    ) {
-                                        Text("Disconnect")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Footer: advertised caps (kept from v0.2.0 status area).
-            item(key = "footer") {
-                Text(
-                    "caps: ${caps.joinToString(", ")}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            // --- bottom pill nav (Task 2.3) --------------------------------
+            BottomPillNav(selected = selectedTab, onSelect = { selectedTab = it })
         }
 
-        // --- dialogs (outside the LazyColumn: they are windows, not content) ---
+        // --- dialogs (outside the pages: they are windows, not content) -------
 
         // Task 1.5 — QR onboarding: authorize a new device (shows the QR) or
         // join from a new device (paste the bundle; camera scan is a TODO).
@@ -1576,6 +1039,32 @@ fun ConfigScreen(incomingUri: Uri? = null) {
             )
         }
 
+        // Task 2.3 — WG peer removal confirm (danger action, Peers page).
+        wgConfirm?.let { p ->
+            AlertDialog(
+                onDismissRequest = { wgConfirm = null },
+                title = { Text("Remove WG peer") },
+                text = {
+                    Text(
+                        "Remove ${p.name} (${p.address ?: "?"}) from WireGuard? " +
+                            "The peer stops authenticating; this cannot be undone.",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { removeWgPeer(p) },
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        )
+                    ) { Text("Remove") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { wgConfirm = null }) { Text("Cancel") }
+                }
+            )
+        }
+
         // Task 2.0b — share-sheet destination: an ACTION_SEND EXTRA_STREAM
         // lands here (manifest intent-filter) → pick one of THIS device's
         // rw shares → upload. Cancel clears the pending Uri.
@@ -1627,6 +1116,1070 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                     TextButton(onClick = { pendingUpload = null }) { Text("Cancel") }
                 }
             )
+        }
+    }
+}
+
+// --- HOME: connection header + status chip + update banner + Actions -----------
+@Composable
+private fun HomePage(
+    ctx: Context,
+    deviceId: String,
+    status: String,
+    conn: ConnState,
+    update: UpdateChecker.UpdateInfo?,
+    presets: List<PresetInfo>,
+    upResult: String?,
+    connected: Boolean,
+    buzz: () -> Unit,
+    onPinFor: (PresetInfo) -> Unit,
+    onSendCmdUp: (PresetInfo) -> Boolean,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Connection header: always-visible context.
+        item(key = "connection") {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        "Mastermind",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    // Live status chip: colored dot + humanized state label.
+                    Card(
+                        shape = RoundedCornerShape(999.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StatusDot(
+                                color = when (conn) {
+                                    ConnState.ONLINE -> StateOnline
+                                    ConnState.CONNECTING -> MaterialTheme.colorScheme.primary
+                                    ConnState.RECONNECTING -> StateReconnecting
+                                    ConnState.STOPPED -> StateStopped
+                                },
+                                pulsing = conn == ConnState.CONNECTING || conn == ConnState.RECONNECTING
+                            )
+                            Text(
+                                when (conn) {
+                                    ConnState.ONLINE -> "online"
+                                    ConnState.CONNECTING -> "connecting"
+                                    ConnState.RECONNECTING -> "reconnecting"
+                                    ConnState.STOPPED -> "stopped"
+                                },
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+                Text(
+                    "device: ${deviceId.ifBlank { "not set" }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                // Raw service status (carries the error detail while
+                // reconnecting) — the humanized chip shows the state,
+                // this line keeps the exact service message.
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // Update banner — installed vs available, sits under the header.
+        update?.let { info ->
+            item(key = "update") {
+                val ctx = LocalContext.current
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "Update available: v${info.version}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                "installed: v${UpdateChecker.installedVersion(ctx)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        FilledTonalButton(onClick = {
+                            UpdateChecker.latest = info
+                            UpdateChecker.startDownload(ctx, info.apkUrl)
+                            Toast.makeText(ctx, "downloading update…", Toast.LENGTH_SHORT).show()
+                        }) { Text("Install") }
+                    }
+                }
+            }
+        }
+
+        // Actions — the old "Rig commands" (renamed; user-defined actions are
+        // a planned Task 3.0 build on top of this same section).
+        item(key = "actions") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("Actions")
+                SectionCard {
+                    if (presets.isEmpty()) {
+                        EmptyRow("No actions yet — the hub pushes the catalog after connect.")
+                    }
+                    // Preset shell commands on other devices (hub pushes the
+                    // catalog after hello; tapping sends cmd_up, result
+                    // arrives as ack_up). DESTRUCTIVE presets (⚠) ask for the
+                    // local PIN first — the typed PIN is checked against the
+                    // locally stored hash and then rides inside the cmd_up
+                    // payload for the hub's target-side check.
+                    for (p in presets) {
+                        OutlinedButton(
+                            onClick = {
+                                if (p.destructive && ConfigStore.hasLocalPin(ctx)) {
+                                    onPinFor(p)
+                                } else if (!onSendCmdUp(p)) {
+                                    Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    buzz()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            colors = if (p.destructive) ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ) else ButtonDefaults.outlinedButtonColors()
+                        ) {
+                            Text(if (p.destructive) "⚠ ${p.label}" else p.label)
+                        }
+                    }
+                    upResult?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- PEERS: fleet device list + WG peer management ------------------------------
+@Composable
+private fun PeersPage(
+    fleet: List<JSONObject>,
+    connected: Boolean,
+    canEnroll: Boolean?,
+    wgPeers: List<Wg.Peer>?,
+    wgMsg: String?,
+    onRefreshWg: () -> Unit,
+    onConfirmRemove: (Wg.Peer) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Fleet — the /devices snapshot.
+        item(key = "fleet") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("Fleet")
+                SectionCard {
+                    if (fleet.isEmpty()) {
+                        EmptyRow(
+                            if (connected) "No devices seen yet — the fleet refreshes every ~15s."
+                            else "No fleet yet — connect to the hub to see devices."
+                        )
+                    }
+                    for (d in fleet) {
+                        val online = d.optInt("online") == 1
+                        val batt = d.optInt("battery", -1)
+                        val charging = d.optBoolean("charging", false)
+                        val wg = if (d.has("wg_reachable") && !d.isNull("wg_reachable"))
+                            d.optInt("wg_reachable") else null
+                        val ver = if (d.has("app_version") && !d.isNull("app_version"))
+                            d.optString("app_version") else null
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StatusDot(
+                                color = if (online) StateOnline else StateStopped,
+                                pulsing = false
+                            )
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(0.dp)
+                            ) {
+                                Text(
+                                    d.optString("id"),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                // Task 2.3: app_version is first-class now.
+                                if (ver != null) {
+                                    Text(
+                                        "v$ver",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            if (wg != null) {
+                                Text(
+                                    if (wg == 1) "wg ✓" else "wg ✕",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (wg == 1) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            // "online · 87% · charging" — one readable line.
+                            val line = buildString {
+                                append(if (online) "online" else "offline")
+                                if (batt in 0..100) {
+                                    append(" · ").append(batt).append('%')
+                                    if (charging) append(" · charging")
+                                }
+                            }
+                            Text(
+                                line,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // WG peer management (can_enroll gated, Task 2.3).
+        item(key = "wg") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("WireGuard peers")
+                SectionCard {
+                    when {
+                        canEnroll == null -> LoadingRow("checking trust…")
+                        canEnroll == false -> EmptyRow(
+                            "No enrollment authority — peer management needs can_enroll."
+                        )
+                        else -> {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "wg-easy peers (tunnel only)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = onRefreshWg) { Text("Refresh") }
+                            }
+                            wgMsg?.let {
+                                Text(
+                                    it,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            val peers = wgPeers
+                            when {
+                                peers == null -> LoadingRow("loading peers…")
+                                peers.isEmpty() -> EmptyRow("No WireGuard peers.")
+                                else -> for (p in peers) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                                            Text(
+                                                p.name,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                "${p.address ?: "?"} · handshake ${relativeAge(p.lastHandshake)}" +
+                                                    if (p.enabled) "" else " · disabled",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (p.removable) {
+                                            // Danger-styled, confirm dialog gates it.
+                                            TextButton(
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                                onClick = { onConfirmRemove(p) },
+                                                colors = ButtonDefaults.textButtonColors(
+                                                    contentColor = MaterialTheme.colorScheme.error
+                                                )
+                                            ) { Text("Remove") }
+                                        } else {
+                                            Text(
+                                                "in use",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- FILES: hub-hosted folders drive ---------------------------------------------
+@Composable
+private fun FilesPage(
+    shares: List<Shares.ShareInfo>?,
+    filesShare: Shares.ShareInfo?,
+    filesPath: String,
+    filesList: List<Shares.Entry>?,
+    filesBusy: String?,
+    filesMsg: String?,
+    onBack: () -> Unit,
+    onOpen: (Shares.ShareInfo) -> Unit,
+    onUp: () -> Unit,
+    onInto: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onUpload: () -> Unit,
+    onDownload: (Shares.Entry) -> Unit,
+    onDeleteFile: (Shares.Entry) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "files") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("Files")
+                SectionCard {
+                    // Hub-hosted folders drive. Rows are ≥48dp touch targets;
+                    // file rows show name + humanized size.
+                    val sh = shares
+                    when {
+                        sh == null -> LoadingRow("loading shares…")
+                        filesShare == null && sh.isEmpty() -> EmptyRow(
+                            "No shares yet — an enroller device can create one (POST /shares) and grant you access."
+                        )
+                        else -> {
+                            filesBusy?.let { LoadingRow(it) }
+                            filesMsg?.let {
+                                Text(
+                                    it,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            // Share list (collapses when a share is opened).
+                            AnimatedVisibility(
+                                visible = filesShare == null,
+                                enter = fadeIn(),
+                                exit = fadeOut()
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    for (share in sh) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .clickable(enabled = share.rw != null) { onOpen(share) },
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                "▸",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                share.name,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                modifier = Modifier.weight(1f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                share.rw ?: "no access",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            // Folder navigation (expands when a share is opened).
+                            val s = filesShare
+                            AnimatedVisibility(
+                                visible = s != null,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut()
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    val share = s ?: return@Column
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            onClick = onBack
+                                        ) { Text("Back") }
+                                        Text(
+                                            "${share.name}/${filesPath}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedButton(
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            onClick = onRefresh
+                                        ) { Text("Refresh") }
+                                        if (share.rw == "rw") {
+                                            OutlinedButton(
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                                onClick = onUpload
+                                            ) { Text("Upload") }
+                                        }
+                                    }
+                                    val fl = filesList
+                                    when {
+                                        fl == null -> LoadingRow(
+                                            "listing ${if (filesPath.isEmpty()) "/" else filesPath}…"
+                                        )
+                                        fl.isEmpty() -> EmptyRow("Empty folder.")
+                                        else -> {
+                                            if (filesPath.isNotEmpty()) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                                        .clickable(onClick = onUp),
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        "◂",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Text("..", modifier = Modifier.weight(1f))
+                                                }
+                                            }
+                                            for (e in fl) {
+                                                if (e.isDir) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                                            .clickable { onInto(e.name) },
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            "▸",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                        Text(
+                                                            e.name,
+                                                            style = MaterialTheme.typography.bodyLarge,
+                                                            modifier = Modifier.weight(1f),
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            humanSize(e.size),
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                } else {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            "•",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                        Column(
+                                                            Modifier.weight(1f),
+                                                            verticalArrangement = Arrangement.spacedBy(0.dp)
+                                                        ) {
+                                                            Text(
+                                                                e.name,
+                                                                style = MaterialTheme.typography.bodyMedium,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                            Text(
+                                                                humanSize(e.size),
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            )
+                                                        }
+                                                        TextButton(
+                                                            modifier = Modifier.heightIn(min = 48.dp),
+                                                            onClick = { onDownload(e) }
+                                                        ) { Text("Download") }
+                                                        if (share.rw == "rw") {
+                                                            // Destructive: error-toned, never
+                                                            // next to the primary action.
+                                                            TextButton(
+                                                                modifier = Modifier.heightIn(min = 48.dp),
+                                                                onClick = { onDeleteFile(e) },
+                                                                colors = ButtonDefaults.textButtonColors(
+                                                                    contentColor = MaterialTheme.colorScheme.error
+                                                                )
+                                                            ) { Text("Delete") }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- CLIPBOARD: latest fleet entry + history (NO Push button — auto-sync or
+// the fleet devices push; the manual button was removed in v0.12.0) ---------------
+@Composable
+private fun ClipboardPage(
+    clip: MastermindService.FleetClip?,
+    onCopy: (String) -> Unit,
+    onOpenHistory: () -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "clipboard") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("Clipboard")
+                SectionCard {
+                    if (clip != null) {
+                        Text(
+                            "from ${clip.from}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            clip.text.take(500),
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 6,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        FilledTonalButton(onClick = { onCopy(clip.text) }) { Text("Copy") }
+                    } else {
+                        EmptyRow("No fleet clipboard yet — copy from any device (auto-sync pushes it).")
+                    }
+                    HorizontalDivider(
+                        thickness = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    // History: the shared 50-row clip window with per-entry
+                    // Copy / Pin / Delete (pinned rows survive the prune).
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        onClick = onOpenHistory
+                    ) { Text("History (50)") }
+                }
+            }
+        }
+    }
+}
+
+// Clip history overlay — full-screen list over the current page. Per-entry
+// Copy / Pin (📌 toggle) / Delete (danger).
+@Composable
+private fun ClipHistoryOverlay(
+    clips: List<Clips.Clip>?,
+    msg: String?,
+    onBack: () -> Unit,
+    onCopy: (String) -> Unit,
+    onPin: (Clips.Clip) -> Unit,
+    onUnpin: (Clips.Clip) -> Unit,
+    onDelete: (Clips.Clip) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextButton(onClick = onBack) { Text("◂ Back") }
+                Text(
+                    "Clipboard history",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onRefresh) { Text("Refresh") }
+            }
+            SectionHeader("History (50) — pinned first")
+            msg?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            val list = clips
+            when {
+                list == null -> LoadingRow("loading history…")
+                list.isEmpty() -> EmptyRow("No clips yet — the fleet pushes them as devices copy.")
+                else -> LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    for (c in list) {
+                        item(key = c.id) {
+                            SectionCard {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        (if (c.pinned) "📌 " else "") + "from ${c.from} · ${relativeAge(c.createdAt)}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    TextButton(
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        onClick = { onCopy(c.text) }
+                                    ) { Text("Copy") }
+                                    if (c.pinned) {
+                                        TextButton(
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            onClick = { onUnpin(c) }
+                                        ) { Text("Unpin") }
+                                    } else {
+                                        TextButton(
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            onClick = { onPin(c) }
+                                        ) { Text("Pin") }
+                                    }
+                                    TextButton(
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        onClick = { onDelete(c) },
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        )
+                                    ) { Text("Delete") }
+                                }
+                                Text(
+                                    c.text.take(500),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- SETTINGS: Trust + Onboarding + Connection setup + auto-sync + caps ----------
+@Composable
+private fun SettingsPage(
+    ctx: Context,
+    hubUrl: String,
+    deviceId: String,
+    ready: Boolean,
+    canEnroll: Boolean?,
+    trust: Trust.State?,
+    trustMsg: String?,
+    trustOpen: Boolean,
+    matrixOpen: Boolean,
+    hasLocalPin: Boolean,
+    autoSync: Boolean,
+    a11yOn: Boolean,
+    caps: List<String>,
+    setupOpen: Boolean,
+    onToggleSetup: () -> Unit,
+    onHubUrl: (String) -> Unit,
+    onDeviceId: (String) -> Unit,
+    onSaveConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onTrustOpen: () -> Unit,
+    onMatrixOpen: () -> Unit,
+    onEnrollFlag: (String, Boolean) -> Unit,
+    onDeny: (String, String, Boolean) -> Unit,
+    onClearPin: () -> Unit,
+    onSetPin: () -> Unit,
+    onShowEnroll: () -> Unit,
+    onShowJoin: () -> Unit,
+    onAutoSync: (Boolean) -> Unit,
+    onOpenA11y: () -> Unit,
+    onRefreshTrust: () -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // ADMIN divider (same vocabulary as the old admin zone).
+        item(key = "admin-divider") {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                HorizontalDivider(Modifier.weight(1f), thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                Text(
+                    "SETTINGS",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    letterSpacing = 2.sp
+                )
+                HorizontalDivider(Modifier.weight(1f), thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
+
+        item(key = "admin") {
+            SectionCard(admin = true) {
+                // Trust: visible ONLY for can_enroll=1 devices (GET /trust
+                // 403s for everyone else). Enrollment-authority toggles, the
+                // local device's per-target control matrix, and the local PIN.
+                Text(
+                    "Device trust",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                when {
+                    canEnroll == null -> LoadingRow("checking trust…")
+                    canEnroll == false -> EmptyRow(
+                        "This device has no enrollment authority — nothing to manage."
+                    )
+                }
+                val t = trust
+                if (canEnroll == true && t != null) {
+                    // Expandable: enrollment authority (who may mint certs).
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable(onClick = onTrustOpen),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Enrollment authority",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            if (trustOpen) "▾" else "▸",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = trustOpen,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (d in t.devices) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        d.id + (if (d.hasPin) "  🔒" else ""),
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Switch(
+                                        checked = d.canEnroll,
+                                        onCheckedChange = { allow -> onEnrollFlag(d.id, allow) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    // Expandable: this device's control matrix.
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable(onClick = onMatrixOpen),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "My control matrix (denied targets for $deviceId)",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2
+                        )
+                        Text(
+                            if (matrixOpen) "▾" else "▸",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = matrixOpen,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (other in t.devices.filter { it.id != deviceId }) {
+                                val denied = deviceId in t.denials.mapNotNull { p ->
+                                    if (p.first == deviceId) p.second else null
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        other.id,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Switch(
+                                        checked = denied,
+                                        onCheckedChange = { deny -> onDeny(deviceId, other.id, deny) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    trustMsg?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    // Local destructive PIN: stored hashed on-device AND
+                    // on the hub (gates destructive presets aimed at
+                    // THIS device too).
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            onClick = onSetPin
+                        ) { Text(if (hasLocalPin) "Change PIN" else "Set PIN") }
+                        if (hasLocalPin) {
+                            OutlinedButton(
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                                onClick = onClearPin
+                            ) { Text("Clear PIN") }
+                        }
+                    }
+                }
+
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                // Onboarding: authorize a new device (shows the QR) or
+                // join from a new device (paste the bundle). The Enroll
+                // button is GATED on enrollment authority.
+                Text(
+                    "Onboarding",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (canEnroll != false) {
+                        OutlinedButton(
+                            enabled = ready && canEnroll != false,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            onClick = onShowEnroll
+                        ) { Text("Enroll new device") }
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = onShowJoin
+                    ) { Text("Join via QR") }
+                }
+
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                // Connection setup: hub URL + device id + connect.
+                // Collapsed by default once configured; auto-opened for
+                // a fresh install (no config yet).
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable(onClick = onToggleSetup),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Connection setup",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            if (ready) hubUrl else "not configured",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        if (setupOpen) "▾" else "▸",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                AnimatedVisibility(
+                    visible = setupOpen,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = hubUrl,
+                            onValueChange = onHubUrl,
+                            label = { Text("Hub URL (ws://host:port/ws)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = deviceId,
+                            onValueChange = onDeviceId,
+                            label = { Text("Device ID") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Button(
+                                enabled = ready,
+                                onClick = onSaveConnect
+                            ) {
+                                Text("Save & connect")
+                            }
+                            // Destructive: error-toned, separated from
+                            // the primary connect action.
+                            OutlinedButton(
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                                onClick = onDisconnect
+                            ) {
+                                Text("Disconnect")
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                // Task 2.3 — clipboard auto-sync toggle (moved here from the
+                // old Clipboard card; SETTINGS owns preferences).
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Clipboard auto-sync",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            if (a11yOn) "accessibility service: enabled"
+                            else "accessibility service: not enabled",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = autoSync,
+                        onCheckedChange = { on -> onAutoSync(on) }
+                    )
+                }
+                if (autoSync && !a11yOn) {
+                    Text(
+                        "Background clipboard reading needs the accessibility service — enable Mastermind in Settings → Accessibility.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        onClick = onOpenA11y
+                    ) { Text("Open accessibility settings") }
+                }
+
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                // Footer: advertised caps (kept from v0.2.0 status area).
+                Text(
+                    "caps: ${caps.joinToString(", ")}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

@@ -39,6 +39,13 @@ object ConfigStore {
     private const val KEY_PIN = "pin_hash"
     private const val PIN_ITERS = 32768
 
+    // Task 2.3 — auto-connect on app start: TRUE only when the user has a
+    // saved config (device id explicitly stored at least once). The load()
+    // defaults are placeholders, not config — a fresh install must NOT
+    // auto-connect; it waits for Connection setup.
+    fun hasConfig(ctx: Context): Boolean =
+        prefs(ctx).contains(KEY_DEVICE) && !prefs(ctx).getString(KEY_DEVICE, "").isNullOrBlank()
+
     fun load(ctx: Context): ClientConfig {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         var url = p.getString(KEY_URL, ClientConfig.DEFAULT_URL) ?: ClientConfig.DEFAULT_URL

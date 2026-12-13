@@ -420,10 +420,14 @@ class MastermindService : Service() {
 
     // --- protocol frames -------------------------------------------------------
 
+    // Task 2.3 (protocol v1.6, additive): hello carries `app_version` so the
+    // hub's device row (and Fleet UI) shows who runs what — the outdated-old-
+    // app-version class of confusion dies here.
     private fun helloFrame(deviceId: String): String = JSONObject()
         .put("type", "hello")
         .put("v", 1)
         .put("device", deviceId)
+        .put("app_version", UpdateChecker.installedVersion(this))
         .put("caps", JSONArray(MastermindService.caps))
         .toString()
 
