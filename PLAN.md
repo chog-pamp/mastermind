@@ -482,3 +482,46 @@ leo's vision: commands become **actions** — premade library + user-created, no
 
 ## Anchor steals deferred
 Screen streaming + remote input (big, own plan), image clipboard, media controls (MPRIS2/MediaSession), SMS from rig, phone-as-webcam, Ctrl+K palette, custom theme sync.
+
+---
+
+# Plan v0.15.0 — Task 3.2 Remote input (phone as touchpad + keyboard for a desktop)
+
+Anchor steal, phase 1 of the "big one". Screen streaming follows as v0.16.0 and reuses the same input path.
+
+## Protocol v1.9 (additive)
+- `input {id, target, ...}` device→hub: phone sends pointer/key events for a target device. Hub validates via cmd_acl (source→target), forwards to target's socket as `input_evt {id, from, kind, ...}`; target replies `input_ack {id, ok}` back to sender.
+- Event kinds: `move {dx, dy}` (relative, ints), `click {button: 1|2|3}`, `scroll {dy}`, `key {key, mods[]}` (xkb-style key names: Return, BackSpace, Tab, Escape, arrows, letters), `text {text}` (type a string).
+- Capability: Rust client advertises `input` in hello caps when an injection backend is available; hub stores it (devices.capabilities already exists). Android PEERS shows "Control" only for devices advertising `input`.
+
+## Rust client (workstation side; runs inside desktop app + rig daemon)
+- New `client/src/input.rs`: backend detection at startup — (a) `/dev/uinput` writable → uinput evdev virtual mouse+keyboard (works X11 + Wayland, kernel level); (b) else `DISPLAY` set and `xdotool` present → XTEST via xdotool (X11/Xvfb test path); (c) none → no `input` cap.
+- Handles `input_evt` frames, maps kinds to backend, replies `input_ack`. Pointer move = relative deltas; click = button down+up; scroll = wheel events; key = key down+up with modifiers; text = type string.
+- Desktop UI: Connection card shows "Remote input: ready" (or "unavailable" + why).
+- One-time workstation setup (docs/DESKTOP.md): udev rule granting user access to /dev/uinput (`SUBSYSTEM=="misc", KERNEL=="uinput", GROUP="input", MODE="0660"` + user in `input` group, modprobe uinput) — leo-side.
+
+## Hub
+- WS `input` handling + relay + ACL; no REST needed. Docs: PROTOCOL.md v1.9 section.
+
+## Android
+- PEERS page: device rows advertising `input` get a **Control** button → Control screen: big touchpad area (drag = relative move, tap = left click, two-finger tap = right click, two-finger vertical drag = scroll), mouse button row (L/R/middle), text input field + send (types via `text`), compact key row (Esc, Tab, Enter, Backspace, arrows, Ctrl/Alt/Shift toggles). Back returns to PEERS. Disable UI with "target offline" state.
+
+## Tests (live)
+- `test/input-test.mjs`: simulated phone + simulated desktop WS sockets through the hub: input relayed verbatim with `from`; input_ack returns to sender; ACL deny pixel→huawei rejected; unknown kind → error frame, socket survives.
+- Rig-side injection check: run a client instance against Xvfb :60 with `MIND_INPUT_BACKEND=xtest` (xdotool), send move/click/text, verify with `xdotool getmouselocation` + a focused xterm/xdotool type echo — or if /dev/uinput writable on rig, verify uinput device creation.
+- Regression: actions-test + notify-test still pass.
+
+## Release
+- Android v0.15.0 (versionCode 18); desktop app v0.2.0 rebuilt with .deb + AppImage attached; client crate 0.12.0; rig daemon restarted.
+
+# Plan v0.16.0 — Task 3.3 Screen streaming (view + touch control)
+
+- Desktop client captures: detect backend — X11 (`ffmpeg -f x11grab` or `import`/xwd), wlroots Wayland (`grim`), else report unavailable. v1 = MJPEG frames (quality ~70, ≤1280px wide, 5 fps idle / 10 fps while viewing), base64 in WS `screen_frame {jpeg, w, h, ts}`.
+- Phone subscribes with `screen_sub {target}` / `screen_unsub`; hub relays latest frame only (drop-oldest) to subscribers; phone shows fullscreen ImageView + touch→relative input_evt (reuses v0.15.0 path).
+- Requires desktop app v0.2.x running; capability `screen` advertised in hello.
+- Tests: hub relay + drop-oldest; rig-side frame generation on Xvfb :60 verified by file size/JPEG magic; phone UI unverified (leo-side).
+
+# Plan v0.17.0 — Task 3.4 Image clipboard + media controls
+
+- Clipboard: `clip` frame accepts `image_b64` (PNG/JPEG, cap ~2 MB) alongside text; history stores thumbnails; Android clipboard card renders image previews; Android push of image clips.
+- Media controls: Android `MediaSession` listener (or MediaStyle notification from NotifListener) → `media_state {app, title, artist, playing, art_b64?}` → hub → desktop MPRIS2 (playerctl); phone UI transport buttons → `media_cmd {action: play|pause|next|prev}`; desktop→phone control via existing notify path.
