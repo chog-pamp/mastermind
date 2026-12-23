@@ -445,3 +445,40 @@ Expected: scrcpy window shows the Pixel. Commit.
 
 ## Deferred (next plan, Task 3.0 "Actions")
 - commands → "actions": premade library + user-created; kinds: shell (rig), phone actions (notify, open_url, flashlight, volume, dnd, clipboard_write, hotspot via shizuku), phonebox-style device actions; per-action target + icon + PIN flag; stored in DB, synced via a catalog frame (like presets but richer). Designed AFTER v0.12.0 ships and gets dogfooded.
+
+---
+
+# Plan v0.13.0 — Task 3.0 "Actions" (commands → user-defined actions)
+
+leo's vision: commands become **actions** — premade library + user-created, not limited to shell (phone actions too, phonebox-esque). Steal from Anchor: supervised vs detached run modes; only host-saved things are triggerable; "run" from any device.
+
+## Data model (migration 010)
+- `actions(id TEXT PK slug, label TEXT, kind TEXT CHECK(kind IN ('shell','phone')), target TEXT, spec TEXT JSON, destructive INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1, created_by TEXT, created_at TEXT)`
+- shell spec: `{"command":"…","run_mode":"supervised"|"detached"}` (detached wraps `nohup … >/dev/null 2>&1 &`, returns immediately; supervised runs synchronously, 30s ack SLA, 4KB output cap)
+- phone spec: `{"type":"flashlight","params":{…}}` — maps 1:1 to the existing Android native action types (ping, notify, open_url, flashlight, volume, dnd, clipboard_write, shizuku, tasker.*)
+- Seed: presets.json entries become shell actions (target rig, status/pm2/docker/clip-read); two premade phone actions (Flashlight, Ping) targeting pixel.
+
+## Hub API
+- GET /actions (any device auth) → full catalog
+- POST /actions {label, kind, target, spec, destructive?} (can_enroll) — validate kind, spec shape, target exists, slug auto from label
+- PATCH /actions/:id, DELETE /actions/:id (can_enroll)
+- Execution stays on the existing cmd_up/ack_up frames: `cmd_up {id, action:<slug>, pin?}` → hub resolves action → ACL check (cmd_acl source→target) → destructive PIN scrypt gate → shell: `cmd {type:'shell'}` to target; phone: `cmd {type:spec.type, ...spec.params}` to target → `ack_up {id, ok, result}` back to requester. Legacy preset names in cmd_up still resolve via presets.json fallback (compat).
+- Protocol v1.7: after hello_ok push `presets` (derived from enabled shell actions, old shape — old clients keep working) THEN new `actions` frame (full catalog objects: id,label,kind,target,spec,destructive). Order: hello_ok → presets → actions → clip.
+
+## Android (HOME page)
+- "Actions" section: list grouped by target (shell actions + phone actions), Run buttons, results as today; admin (can_enroll) sees ＋ New action → editor dialog: label, kind (shell|phone), target picker (from /devices), shell: command + run_mode toggle; phone: capability picker + params JSON; destructive toggle; edit/delete.
+- Destructive actions → PIN dialog (existing flow). All other pages unchanged.
+
+## Out of scope (desktop v0.1.0 keeps working via presets compat frame)
+- Desktop Actions UI, action scheduling, run history (next iteration).
+
+# Plan v0.14.0 — Task 3.1 Notification mirror (phone → other devices)
+
+- Android: `NotifListener : NotificationListenerService` (BIND_NOTIFICATION_LISTENER_SERVICE; user grants in Settings → Notification access; skip own app, skip ongoing, dedupe by key+ts, rate-limit 10/min) → WS `notify_evt {id, app, title, text, ts}` to hub. Toggle in SETTINGS.
+- Hub: protocol v1.7 additive frame `notify_evt`; table `notifications` (id, from_device, app, title, text, ts; prune keep 200); fan-out to OTHER online devices as `notify_evt {from, app, title, text, ts}`; REST GET /notifications (last 100).
+- Android: HOME header bell → sheet listing recent notifications; inbound notify_evt shows a system toast/notification via existing notify path.
+- Desktop: daemon surfaces inbound notify_evt (Tauri notification or in-app feed — minimal: in-app feed line + desktop notification if Tauri API available).
+- Unverified by nature: real NotificationListener grant flow on GOS — leo confirms.
+
+## Anchor steals deferred
+Screen streaming + remote input (big, own plan), image clipboard, media controls (MPRIS2/MediaSession), SMS from rig, phone-as-webcam, Ctrl+K palette, custom theme sync.
