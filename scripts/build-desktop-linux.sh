@@ -32,7 +32,12 @@ if [ "${SKIP_APT:-0}" != "1" ]; then
   say "Installing system dependencies"
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    sudo apt-get update -y
+    # A previous interrupted apt run leaves dpkg half-configured and makes
+    # EVERY install fail with "dpkg avbröts". Repair before doing anything
+    # (harmless no-op when dpkg is clean).
+    sudo dpkg --configure -a || true
+    sudo apt-get update -y || true
+    sudo apt-get -f install -y || true
     # Tauri v2 build deps + runtime helpers (ffmpeg = screen capture, xdotool = X11 input fallback)
     PKGS=(build-essential curl wget file git pkg-config libssl-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev
@@ -43,12 +48,17 @@ if [ "${SKIP_APT:-0}" != "1" ]; then
       if ! dpkg -s "$p" >/dev/null 2>&1; then MISSING+=("$p"); fi
     done
     if [ "${#MISSING[@]}" -gt 0 ]; then
-      sudo apt-get install -y "${MISSING[@]}" || {
-        echo "Some packages failed — retrying individually to see which:"
-        for p in "${MISSING[@]}"; do
-          sudo apt-get install -y "$p" || echo "  !! $p not available on this distro (webkit2gtk-4.1 needs Debian 12+/Ubuntu 22.04+)"
-        done
-      }
+      if ! sudo apt-get install -y "${MISSING[@]}"; then
+        echo "apt install failed — retrying after another dpkg repair..."
+        sudo dpkg --configure -a || true
+        sudo apt-get -f install -y || true
+        sudo apt-get install -y "${MISSING[@]}" || {
+          echo "!! apt is still broken — fix it manually, then re-run this script:"
+          echo "   sudo dpkg --configure -a && sudo apt-get -f install -y"
+          echo "   (the failing packages were: ${MISSING[*]})"
+          exit 1
+        }
+      fi
     else
       echo "all apt packages already installed"
     fi
