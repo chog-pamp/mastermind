@@ -233,3 +233,29 @@ keep working unchanged.
     validates kind, spec shape and that the target device exists.
   - `PATCH /actions/:id` — partial update (same validation).
   - `DELETE /actions/:id`.
+
+## v1.8 (additive — Task 3.1: notification mirror, phone → other devices)
+
+Fully backward compatible; old clients ignore the unknown frame type (the
+Android `when` has no else branch, the Rust daemon logs and continues).
+
+- device → hub: `notify_evt { type, id?, app, title, text, ts }` — THIS device
+  mirrors one of its system notifications. `app` is a non-empty string
+  (≤ 64 chars, the app label or package), `title` ≤ 512, `text` ≤ 4096, `ts`
+  is the notification's post time (epoch ms). Missing `id` → hub UUID.
+  Bad payloads get `error { code: 'bad_notify_evt' }`; the connection stays
+  up. The hub stores the row in `notifications` (the 200 newest kept) and
+  fans the frame out to every OTHER connected device right away — the sender
+  never receives its own notification back.
+- hub → device (fan-out): `notify_evt { type, from, app, title, text, ts }` —
+  `from` is the mirroring device's id. Receivers show it as a system
+  notification (Android `notify` channel; desktop in-app feed + log).
+- REST (device-auth, any device — fleet data, no can_enroll gate):
+  - `GET /notifications` → `{ notifications: [{ id, from_device, app, title,
+    text, ts }] }` — the 100 newest rows, newest first.
+- Android source filters (client-side): own package, ongoing /
+  foreground-service notifications, channels below IMPORTANCE_DEFAULT, dedupe
+  on package+title+text+postTime, and a 10/minute rate limit. The SETTINGS
+  "Mirror notifications" toggle (default OFF) gates pushing entirely; the
+  listener needs the one-time Notification-access grant (Settings →
+  Notifications → Device & app notifications on GOS).

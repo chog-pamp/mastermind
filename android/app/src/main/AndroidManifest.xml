@@ -58,6 +58,19 @@
                 android:resource="@xml/clipboard_service" />
         </service>
 
+        <!-- Task 3.1 (v0.14.0) — NotifListener: mirrors posted notifications
+             to the hub (notify_evt). Inert until the user grants Notification
+             access (Settings → Notifications → Device & app notifications). -->
+        <service
+            android:name=".NotifListener"
+            android:exported="false"
+            android:label="Mastermind notification mirror"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <!-- Self-updater: shares the downloaded APK with the system installer. -->
         <provider
             android:name="androidx.core.content.FileProvider"

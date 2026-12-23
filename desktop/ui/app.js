@@ -89,6 +89,22 @@ function clipLine(detail) {
   $("clip-last").textContent = detail;
 }
 
+// v1.8 (Task 3.1) — inbound notify_evt feed (newest first, keep 30).
+const notifFeed = [];
+function notifLine(d) {
+  const empty = $("notif-empty");
+  if (empty) empty.remove();
+  const ts = d.ts ? new Date(d.ts).toLocaleTimeString() : "";
+  notifFeed.unshift(
+    `<div><div><strong>${escapeHtml(d.title || d.app)}</strong> <span class="muted tiny">${escapeHtml(d.app)} · ${escapeHtml(d.from)}${ts ? " · " + ts : ""}</span></div><div class="muted small">${escapeHtml(d.text || "")}</div></div>`
+  );
+  if (notifFeed.length > 30) notifFeed.length = 30;
+  $("notif-feed").innerHTML = notifFeed.join("");
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
 // --- Rig commands ------------------------------------------------------------
 
 function renderPresets(presets) {
@@ -244,6 +260,7 @@ listen("mm", (e) => {
   if (ev.kind === "Status") setStatus(ev.data);
   if (ev.kind === "Presets") renderPresets(ev.data);
   if (ev.kind === "Clip") clipLine(`last: ${ev.data.dir} — ${ev.data.detail}`);
+  if (ev.kind === "Notify") notifLine(ev.data);
   if (ev.kind === "AckUp") {
     const fired = pendingAck.get(ev.data.id);
     if (fired) {

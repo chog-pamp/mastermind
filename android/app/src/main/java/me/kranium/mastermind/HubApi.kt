@@ -153,6 +153,59 @@ object Clips {
     }
 }
 
+// --- Task 3.1 (v0.14.0): notification mirror (GET /notifications) ------------
+// Fleet-wide recent notifications, newest first (hub keeps the 100 newest).
+object Notifs {
+
+    data class Notif(
+        val id: String,
+        val from: String,
+        val app: String,
+        val title: String,
+        val text: String,
+        val ts: Long,
+    )
+
+    private fun call(ctx: Context, req: Request): String {
+        val cfg = ConfigStore.load(ctx)
+        val mtls = CertAuth.build(ctx)
+        val http = mtls ?: OkHttpClient()
+        val b = if (mtls == null) req.newBuilder().header("x-client-cn", cfg.deviceId) else req.newBuilder()
+        http.newCall(b.build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw Exception("hub said HTTP ${resp.code}: ${body.take(200)}")
+            return body
+        }
+    }
+
+    /** GET /notifications → the 100-row window; null on any failure. */
+    fun list(ctx: Context): List<Notif>? = try {
+        val cfg = ConfigStore.load(ctx)
+        val body = call(ctx, Request.Builder().url(cfg.httpBase() + "/notifications").get().build())
+        val arr = JSONObject(body).optJSONArray("notifications") ?: JSONArray()
+        val rows = ArrayList<Notif>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val id = o.optString("id")
+            if (id.isNotEmpty()) {
+                rows.add(
+                    Notif(
+                        id = id,
+                        from = o.optString("from_device"),
+                        app = o.optString("app"),
+                        title = o.optString("title"),
+                        text = o.optString("text"),
+                        ts = o.optLong("ts"),
+                    )
+                )
+            }
+        }
+        rows
+    } catch (_: Exception) {
+        null
+    }
+}
+
 // --- Task 3.0 (v0.13.0): user-defined actions catalog ------------------------
 // GET /actions is any-device; writes are can_enroll-gated hub-side (a 403
 // surfaces as the error string the editor dialog shows). Specs ride as JSON:

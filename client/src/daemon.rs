@@ -145,6 +145,8 @@ pub enum Event {
     Presets(Vec<Preset>),
     Clip { dir: String, detail: String },
     AckUp { id: String, ok: bool, result: Value },
+    // v1.8 (Task 3.1): another device mirrored one of its notifications.
+    Notify { from: String, app: String, title: String, text: String, ts: u64 },
 }
 
 // State shared between the daemon loop and the embedder (Tauri):
@@ -543,6 +545,23 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
                         let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
                         let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("?");
                         eprintln!("[client] share_evt: {op} {share}/{path} (from {from})");
+                    }
+                    Some("notify_evt") => {
+                        // v1.8 (Task 3.1): a fleet device mirrored one of its
+                        // notifications — log it and forward to the UI feed.
+                        let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("?");
+                        let app = v.get("app").and_then(|x| x.as_str()).unwrap_or("?");
+                        let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                        let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                        let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
+                        eprintln!("[client] notify_evt from {from}: {app}: {title} — {text}");
+                        st.emit(Event::Notify {
+                            from: from.to_string(),
+                            app: app.to_string(),
+                            title: title.to_string(),
+                            text: text.to_string(),
+                            ts,
+                        });
                     }
                     Some(other) => eprintln!("[client] unknown frame type: {other}"),
                     None => eprintln!("[client] frame without type: {v}"),

@@ -82,6 +82,18 @@ object ConfigStore {
         prefs(ctx).edit().putBoolean(KEY_CLIP_SYNC, on).apply()
     }
 
+    // --- Task 3.1 notification mirror toggle --------------------------------
+    // Default OFF — the NotificationListener grant is a separate manual step
+    // anyway; the toggle lets the user pause mirroring without revoking it.
+    private const val KEY_NOTIF_MIRROR = "notifications_mirror"
+
+    fun notificationsMirror(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_NOTIF_MIRROR, false)
+
+    fun setNotificationsMirror(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_NOTIF_MIRROR, on).apply()
+    }
+
     // --- Task 2.0a local destructive PIN -----------------------------------
 
     private fun prefs(ctx: Context) =

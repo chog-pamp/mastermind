@@ -414,6 +414,20 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var autoSync by remember { mutableStateOf(ConfigStore.clipboardAutoSync(ctx)) }
     var a11yOn by remember { mutableStateOf(ClipboardMonitor.isEnabled(ctx)) }
 
+    // Task 3.1 — notification mirror: SETTINGS toggle + listener-grant state,
+    // HOME bell sheet (REST list merged with live pushes from the service).
+    var mirrorOn by remember { mutableStateOf(ConfigStore.notificationsMirror(ctx)) }
+    var notifAccessOn by remember { mutableStateOf(NotifListener.isEnabled(ctx)) }
+    var notifs by remember { mutableStateOf<List<Notifs.Notif>?>(null) }
+    var notifPush by remember { mutableStateOf(MastermindService.recentNotifications) }
+    var showNotifs by remember { mutableStateOf(false) }
+    var notifMsg by remember { mutableStateOf<String?>(null) }
+    fun refreshNotifs() {
+        Thread {
+            notifs = try { Notifs.list(ctx) } catch (e: Exception) { null }
+        }.start()
+    }
+
     // Task 1.5 — QR onboarding state. Enroll (this device authorizes a NEW
     // device and shows the QR); Join (this device is NEW and pastes the
     // bundle). Both network/mTLS calls run on worker threads — results land
@@ -654,6 +668,8 @@ fun ConfigScreen(incomingUri: Uri? = null) {
             upResult = MastermindService.lastUpResult
             fleetClip = MastermindService.latestClip
             a11yOn = ClipboardMonitor.isEnabled(ctx)
+            notifAccessOn = NotifListener.isEnabled(ctx)
+            notifPush = MastermindService.recentNotifications
             if (tick % 15 == 0) refreshFleet()
             tick++
             delay(1000)
@@ -736,6 +752,11 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                                 params = (a.spec.optJSONObject("params") ?: JSONObject()).toString(),
                                 destructive = a.destructive,
                             )
+                        },
+                        onOpenNotifs = {
+                            showNotifs = true
+                            notifMsg = null
+                            refreshNotifs()
                         }
                     )
                     NavTab.PEERS -> PeersPage(
@@ -785,6 +806,8 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                         hasLocalPin = hasLocalPin,
                         autoSync = autoSync,
                         a11yOn = a11yOn,
+                        mirrorOn = mirrorOn,
+                        notifAccessOn = notifAccessOn,
                         caps = caps,
                         setupOpen = setupOpen,
                         onToggleSetup = { setupOpen = !setupOpen },
@@ -847,6 +870,27 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                                 Toast.makeText(ctx, "no accessibility settings screen", Toast.LENGTH_SHORT).show()
                             }
                         },
+                        onMirror = { on ->
+                            ConfigStore.setNotificationsMirror(ctx, on)
+                            mirrorOn = on
+                            if (on && !NotifListener.isEnabled(ctx)) {
+                                Toast.makeText(
+                                    ctx,
+                                    "Enable Mastermind in notification access",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        },
+                        onOpenNotifAccess = {
+                            try {
+                                ctx.startActivity(
+                                    Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            } catch (_: Exception) {
+                                Toast.makeText(ctx, "no notification access screen", Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onRefreshTrust = { refreshTrust() }
                     )
                 }
@@ -862,6 +906,72 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                         onUnpin = { setClipPinned(it, false) },
                         onDelete = { deleteClip(it) },
                         onRefresh = { clipsMsg = null; refreshClips() }
+                    )
+                }
+
+                // --- Task 3.1 notification sheet (bell): REST history merged
+                // with live notify_evt pushes, newest first -----------------
+                if (showNotifs) {
+                    val live = notifPush.map {
+                        Notifs.Notif(it.id, it.from, it.app, it.title, it.text, it.ts)
+                    }
+                    val merged = (live + (notifs ?: emptyList()))
+                        .distinctBy { "${it.ts}|${it.app}|${it.title}" }
+                        .sortedByDescending { it.ts }
+                    AlertDialog(
+                        onDismissRequest = { showNotifs = false },
+                        title = { Text("Notifications") },
+                        text = {
+                            Column(
+                                modifier = Modifier.heightIn(max = 440.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (notifs == null) LoadingRow("loading…")
+                                if (merged.isEmpty() && notifs != null) {
+                                    Text(
+                                        "No mirrored notifications yet.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                for (n in merged) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            n.title.ifBlank { n.app },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (n.text.isNotBlank()) {
+                                            Text(
+                                                n.text,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            "${n.app} · ${n.from}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    HorizontalDivider(
+                                        thickness = 1.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant
+                                    )
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { notifMsg = null; refreshNotifs() }) {
+                                Text("Refresh")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showNotifs = false }) { Text("Close") }
+                        }
                     )
                 }
             }
@@ -1405,6 +1515,7 @@ private fun HomePage(
     onRunAction: (ActionInfo) -> Unit,
     onNewAction: () -> Unit,
     onEditAction: (ActionInfo) -> Unit,
+    onOpenNotifs: () -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1422,6 +1533,14 @@ private fun HomePage(
                         "Mastermind",
                         style = MaterialTheme.typography.headlineSmall,
                         modifier = Modifier.weight(1f)
+                    )
+                    // Task 3.1 — notification mirror sheet (bell).
+                    Text(
+                        "🔔",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier
+                            .clickable(onClick = onOpenNotifs)
+                            .padding(6.dp)
                     )
                     // Live status chip: colored dot + humanized state label.
                     Card(
@@ -2167,6 +2286,8 @@ private fun SettingsPage(
     hasLocalPin: Boolean,
     autoSync: Boolean,
     a11yOn: Boolean,
+    mirrorOn: Boolean,
+    notifAccessOn: Boolean,
     caps: List<String>,
     setupOpen: Boolean,
     onToggleSetup: () -> Unit,
@@ -2184,6 +2305,8 @@ private fun SettingsPage(
     onShowJoin: () -> Unit,
     onAutoSync: (Boolean) -> Unit,
     onOpenA11y: () -> Unit,
+    onMirror: (Boolean) -> Unit,
+    onOpenNotifAccess: () -> Unit,
     onRefreshTrust: () -> Unit,
 ) {
     LazyColumn(
@@ -2486,6 +2609,48 @@ private fun SettingsPage(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         onClick = onOpenA11y
                     ) { Text("Open accessibility settings") }
+                }
+
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                // Task 3.1 — notification mirror: toggle + the listener grant
+                // deep-link (Settings → Notifications → Device & app
+                // notifications on GOS; ACTION_NOTIFICATION_LISTENER_SETTINGS).
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Mirror notifications",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            if (notifAccessOn) "notification access: granted"
+                            else "notification access: not granted",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = mirrorOn,
+                        onCheckedChange = { on -> onMirror(on) }
+                    )
+                }
+                if (mirrorOn && !notifAccessOn) {
+                    Text(
+                        "Mirroring needs notification access — enable Mastermind under Settings → Notifications → Device & app notifications.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        onClick = onOpenNotifAccess
+                    ) { Text("Open notification access") }
                 }
 
                 HorizontalDivider(

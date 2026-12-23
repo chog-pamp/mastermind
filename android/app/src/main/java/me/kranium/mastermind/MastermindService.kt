@@ -67,6 +67,16 @@ data class ActionInfo(
     val destructive: Boolean,
 )
 
+// Task 3.1 (v1.8) — a notification mirrored by another fleet device.
+data class FleetNotif(
+    val id: String,
+    val from: String,
+    val app: String,
+    val title: String,
+    val text: String,
+    val ts: Long,
+)
+
 // Mastermind Android client (Task 1.4b) — foreground service speaking the
 // Mastermind WS protocol v1 (docs/PROTOCOL.md), same cycle as the Rust
 // reference client (client/src/main.rs):
@@ -129,6 +139,10 @@ class MastermindService : Service() {
         // catch-up replays it) doesn't toast as if it came from someone else.
         @Volatile var latestClip: FleetClip? = null
         @Volatile var ownLastClipId: String? = null
+
+        // Task 3.1 (v1.8): notifications mirrored by OTHER devices, newest
+        // first — the HOME bell sheet merges these with GET /notifications.
+        @Volatile var recentNotifications: List<FleetNotif> = emptyList()
 
         // Task 2.2 (v1.5 echo-loop guard): sha-256 16-hex prefixes of the last
         // clip RECEIVED/APPLIED from the fleet and the last clip PUSHED by us.
@@ -367,6 +381,27 @@ class MastermindService : Service() {
                         toast("${if (op == "put") "📄" else "🗑"} $share/$path — $from")
                     }
                     // hello_ok (late duplicate), hb_ok (reserved), error → ignore
+                    "notify_evt" -> {
+                        // v1.8 (Task 3.1): another device mirrored one of its
+                        // notifications. Show it through the existing notify
+                        // mechanism (same channel/ids as the `notify` action)
+                        // and remember it for the HOME bell sheet.
+                        val from = frame.optString("from")
+                        val app = frame.optString("app")
+                        val title = frame.optString("title")
+                        val text = frame.optString("text")
+                        val ts = frame.optLong("ts", System.currentTimeMillis())
+                        val nid = "$ts-$from-$app"
+                        recentNotifications = (listOf(
+                            FleetNotif(nid, from, app, title, text, ts)
+                        ) + recentNotifications).take(50)
+                        if (text.isNotEmpty() || title.isNotEmpty()) {
+                            val payload = JSONObject()
+                                .put("title", (if (title.isNotEmpty()) title else app).take(512))
+                                .put("text", (if (text.isNotEmpty()) text else app).take(4096))
+                            ackScope.launch { actionNotify(payload, nid) }
+                        }
+                    }
                 }
             }
             return true
@@ -443,6 +478,29 @@ class MastermindService : Service() {
             true
         } catch (_: Exception) {
             ownLastClipId = null
+            false
+        }
+    }
+
+    // Task 3.1 (v1.8): mirror ONE local notification to the fleet. Called by
+    // NotifListener after its filters/dedupe/rate-limit. Returns false when
+    // there is no live session (nothing is queued — notifications are
+    // ephemeral). The hub stores it and fans it out to the other devices.
+    fun sendNotifyEvt(id: String, app: String, title: String, text: String, ts: Long): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            ws.send(
+                JSONObject()
+                    .put("type", "notify_evt")
+                    .put("id", id)
+                    .put("app", app)
+                    .put("title", title)
+                    .put("text", text)
+                    .put("ts", ts)
+                    .toString()
+            )
+            true
+        } catch (_: Exception) {
             false
         }
     }

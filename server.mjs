@@ -206,6 +206,21 @@ function migrate010() {
 }
 migrate010();
 
+// Task 3.1 (v0.14.0): notification mirror — device pushes `notify_evt`, the
+// hub stores it (prune keeps the 200 newest) and fans it out to the other
+// online devices. `ts` is the source notification's post time (epoch ms).
+function migrate011() {
+  db.exec(`CREATE TABLE IF NOT EXISTS notifications (
+    id          TEXT PRIMARY KEY,
+    from_device TEXT NOT NULL,
+    app         TEXT NOT NULL,
+    title       TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL DEFAULT '',
+    ts          INTEGER NOT NULL,
+    created_at  TEXT NOT NULL)`);
+}
+migrate011();
+
 // Folder root for every share (created at boot above; gitignored).
 const SHARES_ROOT = join(ROOT, 'data', 'shares');
 
@@ -683,6 +698,36 @@ function onConnection(ws, cnDevice) {
         }
         return;
       }
+      case 'notify_evt': {
+        // v1.8 (Task 3.1, additive, device → hub): THIS device mirrors one of
+        // its notifications. { type, id?, app, title, text, ts } → stored
+        // (200 newest kept) and fanned out to every OTHER online device as
+        // notify_evt { from, app, title, text, ts }. Bad payloads get an
+        // error frame; the connection stays up (same as clip).
+        const appName = typeof msg.app === 'string' ? msg.app.trim() : '';
+        const title = typeof msg.title === 'string' ? msg.title : '';
+        const text = typeof msg.text === 'string' ? msg.text : '';
+        const ts = Number.isInteger(msg.ts) && msg.ts > 0 ? msg.ts : Date.now();
+        if (!appName || appName.length > 64 || title.length > 512 || text.length > 4096) {
+          return sendError(ws, 'bad_notify_evt',
+            'notify_evt requires app:string 1..64, title<=512, text<=4096, ts:epoch-ms');
+        }
+        const notifId = (typeof msg.id === 'string' && msg.id.length > 0 && msg.id.length <= 128)
+          ? msg.id : randomUUID();
+        db.prepare(`INSERT OR REPLACE INTO notifications
+          (id, from_device, app, title, text, ts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          .run(notifId, deviceId, appName, title, text, ts, nowIso());
+        // Prune keeps the 200 newest by source ts (rowid breaks ties).
+        db.prepare(`DELETE FROM notifications WHERE rowid NOT IN (
+          SELECT rowid FROM notifications ORDER BY ts DESC, rowid DESC LIMIT 200)`).run();
+        app.log.info({ from: deviceId, app: appName, ts }, 'notify_evt received — fanning out');
+        const notifyFrame = { type: 'notify_evt', from: deviceId, app: appName, title, text, ts };
+        for (const [dev, sws] of sockets) {
+          if (dev === deviceId) continue; // sender never gets its own notification back
+          sendFrame(sws, notifyFrame);    // sendFrame guards readyState
+        }
+        return;
+      }
       case 'hb_ok': // reserved: server → client heartbeat ack, ignore from clients
         return;
       default:
@@ -1136,6 +1181,15 @@ app.delete('/clips/:id', { preHandler: deviceAuth }, async (req, reply) => {
   app.log.info({ by: req.device, clip: req.params.id }, 'clip deleted');
   return { ok: true, id: req.params.id };
 });
+
+// --- Task 3.1 (v0.14.0): notification mirror REST ----------------------------
+// The fleet's recent notifications (mirrored from phones). Device auth only —
+// no can_enroll gate, it is fleet data like clip history.
+app.get('/notifications', { preHandler: deviceAuth }, async () => ({
+  notifications: db.prepare(
+    `SELECT id, from_device, app, title, text, ts FROM notifications
+     ORDER BY ts DESC, rowid DESC LIMIT 100`).all(),
+}));
 
 // --- Task 3.0 (v0.13.0): actions catalog REST --------------------------------
 // GET is any-device (every client renders the catalog); ALL writes require
