@@ -147,6 +147,8 @@ pub enum Event {
     AckUp { id: String, ok: bool, result: Value },
     // v1.8 (Task 3.1): another device mirrored one of its notifications.
     Notify { from: String, app: String, title: String, text: String, ts: u64 },
+    // v1.9 (Task 3.2): another device sent remote input; we injected it.
+    Input { from: String, kind: String },
 }
 
 // State shared between the daemon loop and the embedder (Tauri):
@@ -335,10 +337,17 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
     let tx: Tx = Arc::new(tokio::sync::Mutex::new(sink));
     *st.active_tx.lock().await = Some(Arc::clone(&tx));
 
+    // Task 3.2 (v1.9): the `input` cap is advertised ONLY when an injection
+    // backend is available (uinput or XTEST) — the fleet UI keys Control on it.
+    let input_on = crate::input::available();
+    let mut hello_caps = cfg.caps.clone();
+    if input_on && !hello_caps.iter().any(|c| c == "input") {
+        hello_caps.push("input".into());
+    }
     // Handshake: hello within 5 s of connect (hub closes 4401 otherwise).
     send_json(
         &tx,
-        &json!({ "type": "hello", "v": 1, "device": cfg.device_id, "caps": cfg.caps }),
+        &json!({ "type": "hello", "v": 1, "device": cfg.device_id, "caps": hello_caps }),
     )
     .await;
 
@@ -545,6 +554,36 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
                         let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
                         let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("?");
                         eprintln!("[client] share_evt: {op} {share}/{path} (from {from})");
+                    }
+                    Some("input_evt") => {
+                        // v1.9 (Task 3.2): a fleet device sent us a pointer/key
+                        // event. Apply it via the detected backend (uinput or
+                        // XTEST) and ack back to the hub → relayed to the sender.
+                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("?").to_string();
+                        if id.is_empty() {
+                            eprintln!("[client] input_evt without id, ignored");
+                            continue;
+                        }
+                        let tx2 = Arc::clone(&tx);
+                        let frame = v.clone();
+                        let kind2 = kind.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                crate::input::shared().apply(&frame)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("inject task: {e}")));
+                            let mut ack = json!({ "type": "input_ack", "id": id, "ok": res.is_ok() });
+                            if let Err(e) = res {
+                                eprintln!("[client] input_evt {kind2} failed: {e}");
+                                ack["error"] = json!(e.chars().take(160).collect::<String>());
+                            }
+                            send_json(&tx2, &ack).await;
+                        });
+                        eprintln!("[client] input_evt {kind} from {from}");
+                        st.emit(Event::Input { from, kind });
                     }
                     Some("notify_evt") => {
                         // v1.8 (Task 3.1): a fleet device mirrored one of its

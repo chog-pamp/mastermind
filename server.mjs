@@ -333,6 +333,49 @@ const webhookOnly = async (request, reply) => {
 const sockets  = new Map(); // deviceId -> ws (live socket, newest wins)
 const devState = new Map(); // deviceId -> { lastSeen, battery, charging, screen }
 const pending  = new Map(); // cmdId -> { device, timer, settle(ok, result) }
+// v1.9 (Task 3.2): input relays awaiting an input_ack from the TARGET socket.
+// id -> { from, target, timer } — the ack is routed back to `from`.
+const pendingInput = new Map();
+
+// v1.9 input kinds: validate the per-kind payload, return error string or null.
+function inputPayloadError(msg) {
+  const kind = msg.kind;
+  const isInt = n => Number.isInteger(n);
+  switch (kind) {
+    case 'move':
+      if (!isInt(msg.dx) || !isInt(msg.dy) || Math.abs(msg.dx) > 1000 || Math.abs(msg.dy) > 1000)
+        return 'move requires dx:int, dy:int (|n| <= 1000)';
+      return null;
+    case 'click':
+      if (![1, 2, 3].includes(msg.button)) return 'click requires button: 1|2|3';
+      return null;
+    case 'scroll':
+      if (!isInt(msg.dy) || Math.abs(msg.dy) > 500) return 'scroll requires dy:int (|n| <= 500)';
+      return null;
+    case 'key':
+      if (typeof msg.key !== 'string' || msg.key.length < 1 || msg.key.length > 32)
+        return 'key requires key:string 1..32';
+      if (msg.mods !== undefined && (!Array.isArray(msg.mods) ||
+          msg.mods.length > 6 || !msg.mods.every(m => typeof m === 'string' && m.length <= 16)))
+        return 'key mods must be an array of <= 6 strings';
+      return null;
+    case 'text':
+      if (typeof msg.text !== 'string' || msg.text.length < 1 || msg.text.length > 1024)
+        return 'text requires text:string 1..1024';
+      return null;
+    default:
+      return `unknown input kind: ${String(kind).slice(0, 32)}`;
+  }
+}
+
+function failPendingInputFor(device) {
+  for (const [id, p] of pendingInput) {
+    if (p.from === device || p.target === device) {
+      clearTimeout(p.timer);
+      pendingInput.delete(id);
+    }
+  }
+}
 
 const nowIso = () => new Date().toISOString();
 
@@ -511,6 +554,13 @@ function onConnection(ws, cnDevice) {
           msg.app_version.length > 0 && msg.app_version.length <= 32) {
         db.prepare('UPDATE devices SET app_version = ? WHERE id = ?')
           .run(msg.app_version, deviceId);
+      }
+      // v1.9 (Task 3.2): hello `caps` is persisted so the fleet UI can decide
+      // who offers remote input (capability `input`) — devices.capabilities.
+      if (Array.isArray(msg.caps) && msg.caps.length <= 64 &&
+          msg.caps.every(c => typeof c === 'string' && c.length <= 32)) {
+        db.prepare('UPDATE devices SET capabilities = ? WHERE id = ?')
+          .run(JSON.stringify(msg.caps), deviceId);
       }
       const old = sockets.get(deviceId);
       if (old && old !== ws) {
@@ -728,6 +778,56 @@ function onConnection(ws, cnDevice) {
         }
         return;
       }
+      case 'input': {
+        // v1.9 (Task 3.2, additive, device → hub): relay ONE pointer/key
+        // event to a target device. { type, id, target, kind, ...fields } →
+        // ACL check (same cmd_acl source→target matrix) → target socket gets
+        // `input_evt { id, from, kind, ... }` → target replies `input_ack
+        // { id, ok }` → relayed back to THIS sender. Validation errors get an
+        // error frame; the socket stays up.
+        const inputId = (typeof msg.id === 'string' && msg.id.length > 0 && msg.id.length <= 128)
+          ? msg.id : randomUUID();
+        const target = typeof msg.target === 'string' ? msg.target : '';
+        if (!target) return sendError(ws, 'bad_input', 'input requires target:string');
+        const payloadErr = inputPayloadError(msg);
+        if (payloadErr) return sendError(ws, 'bad_input', payloadErr);
+        if (db.prepare('SELECT 1 FROM cmd_acl WHERE source_device = ? AND target_device = ? AND allowed = 0')
+              .get(deviceId, target)) {
+          app.log.warn({ from: deviceId, to: target, kind: msg.kind }, 'input denied (cmd_acl)');
+          return sendError(ws, 'input_denied', `target ${target} denied for ${deviceId} (cmd_acl)`);
+        }
+        const tws = sockets.get(target);
+        if (!tws || tws.readyState !== WebSocket.OPEN) {
+          return sendFrame(ws, { type: 'input_ack', id: inputId, ok: false,
+            error: `target ${target} offline` });
+        }
+        // One pending relay per frame id; a stale entry for the same id is
+        // replaced. 10 s is plenty for a local injection ack.
+        const stale = pendingInput.get(inputId);
+        if (stale) clearTimeout(stale.timer);
+        const timer = setTimeout(() => pendingInput.delete(inputId), 10_000);
+        pendingInput.set(inputId, { from: deviceId, target, timer });
+        sendFrame(tws, { ...msg, type: 'input_evt', id: inputId, from: deviceId });
+        return;
+      }
+      case 'input_ack': {
+        // v1.9: the TARGET device reports the injection result for an
+        // input_evt it just applied; route it back to the originating sender.
+        const ackId = typeof msg.id === 'string' ? msg.id : '';
+        const p = pendingInput.get(ackId);
+        if (!p || p.target !== deviceId) {
+          return sendError(ws, 'unknown_input_ack', 'input_ack does not match a pending input');
+        }
+        clearTimeout(p.timer);
+        pendingInput.delete(ackId);
+        const sws = sockets.get(p.from);
+        if (sws && sws.readyState === WebSocket.OPEN) {
+          const ack = { type: 'input_ack', id: ackId, ok: msg.ok === true };
+          if (typeof msg.error === 'string' && msg.error.length <= 200) ack.error = msg.error;
+          sendFrame(sws, ack);
+        }
+        return;
+      }
       case 'hb_ok': // reserved: server → client heartbeat ack, ignore from clients
         return;
       default:
@@ -740,6 +840,7 @@ function onConnection(ws, cnDevice) {
     if (deviceId !== null && sockets.get(deviceId) === ws) {
       sockets.delete(deviceId);
       failPendingFor(deviceId);
+      failPendingInputFor(deviceId);
       app.log.info({ device: deviceId }, 'device socket closed');
       // NOTE: `online` flag is intentionally NOT cleared here — liveness is
       // hb-based (docs/PROTOCOL.md). The 90 s sweeper owns the offline transition.

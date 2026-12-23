@@ -53,6 +53,8 @@ struct Snapshot {
     hub_url: String,
     presets: Vec<daemon::Preset>,
     clip_backend: String,
+    input_backend: String,
+    input_ready: bool,
     config_path: String,
 }
 
@@ -66,6 +68,8 @@ fn snapshot(state: State<'_, App>) -> Snapshot {
             hub_url: cfg.hub_url.clone(),
             presets: state.st.presets(),
             clip_backend: mastermind_client::clip::describe(),
+            input_backend: mastermind_client::input::describe(),
+            input_ready: mastermind_client::input::available(),
             config_path: enroll::default_config_path().display().to_string(),
         },
         None => Snapshot {
@@ -75,6 +79,8 @@ fn snapshot(state: State<'_, App>) -> Snapshot {
             hub_url: String::new(),
             presets: Vec::new(),
             clip_backend: mastermind_client::clip::describe(),
+            input_backend: mastermind_client::input::describe(),
+            input_ready: mastermind_client::input::available(),
             config_path: enroll::default_config_path().display().to_string(),
         },
     }

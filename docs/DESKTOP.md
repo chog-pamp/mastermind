@@ -49,3 +49,37 @@ Artifacts: `desktop/src-tauri/target/release/bundle/{deb,appimage}/`.
 
 Config path: `~/.config/mastermind/client.toml` (written by `enroll`), cache
 at `~/.local/share/mastermind/cache.db`.
+
+## Remote input (v0.2.0 / protocol v1.9)
+
+The desktop app (and the headless `mastermind-client serve` daemon) injects
+pointer/keyboard events relayed from the phone. The backend is detected once
+at startup:
+
+1. `/dev/uinput` writable → a kernel evdev virtual device ("Mastermind
+   Virtual Input") — works on X11 **and** Wayland.
+2. else `DISPLAY` set and `xdotool` installed → XTEST via xdotool (X11/Xvfb).
+3. else no backend → the client does NOT advertise the `input` capability and
+   the desktop Connection card shows "Remote input: unavailable".
+
+The Connection card shows "Remote input: ready — uinput virtual device" or
+"… — XTEST via xdotool" when a backend is active.
+
+### One-time workstation setup for uinput (recommended)
+
+```sh
+# 1) load the module now and at boot
+sudo modprobe uinput
+echo uinput | sudo tee /etc/modules-load.d/uinput.conf
+
+# 2) udev rule: /dev/uinput group input, mode 0660
+echo 'SUBSYSTEM=="misc", KERNEL=="uinput", GROUP="input", MODE="0660"' \
+  | sudo tee /etc/udev/rules.d/60-mastermind-uinput.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+
+# 3) your user in the input group (re-login afterwards)
+sudo usermod -aG input "$USER"
+```
+
+Test override (used by the rig test): `MIND_INPUT_BACKEND=uinput|xtest|none`.
+On X11 without uinput, `sudo apt install xdotool` is enough (no udev rule).

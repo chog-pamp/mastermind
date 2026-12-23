@@ -1,6 +1,6 @@
 [package]
 name = "mastermind-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Mastermind desktop client (Tauri shell on the Rust core) — Task 1.4c"
 

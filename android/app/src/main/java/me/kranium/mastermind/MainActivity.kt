@@ -29,6 +29,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -41,6 +43,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -81,6 +84,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -90,6 +95,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -406,6 +413,8 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var actionDraft by remember { mutableStateOf<ActionDraft?>(null) }
     var actionsMsg by remember { mutableStateOf<String?>(null) }
     var upResult by remember { mutableStateOf(MastermindService.lastUpResult) }
+    // Task 3.2 (v1.9): the PEERS Control screen target (null = PEERS list).
+    var controlTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var fleetClip by remember { mutableStateOf(MastermindService.latestClip) }
 
     // Task 2.2 — Clipboard auto-sync: the toggle lives in ConfigStore; the
@@ -759,15 +768,31 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                             refreshNotifs()
                         }
                     )
-                    NavTab.PEERS -> PeersPage(
-                        fleet = fleet,
-                        connected = connected,
-                        canEnroll = canEnroll,
-                        wgPeers = wgPeers,
-                        wgMsg = wgMsg,
-                        onRefreshWg = { refreshWgPeers() },
-                        onConfirmRemove = { p -> wgConfirm = p }
-                    )
+                    NavTab.PEERS -> {
+                        val ct = controlTarget
+                        if (ct != null) {
+                            val row = fleet.firstOrNull { it.optString("id") == ct }
+                            ControlPage(
+                                target = ct,
+                                online = row != null && row.optInt("online") == 1,
+                                send = { fields ->
+                                    MastermindService.instance?.sendInput(ct, fields) == true
+                                },
+                                onBack = { controlTarget = null }
+                            )
+                        } else {
+                            PeersPage(
+                                fleet = fleet,
+                                connected = connected,
+                                canEnroll = canEnroll,
+                                wgPeers = wgPeers,
+                                wgMsg = wgMsg,
+                                onRefreshWg = { refreshWgPeers() },
+                                onConfirmRemove = { p -> wgConfirm = p },
+                                onControl = { id -> controlTarget = id }
+                            )
+                        }
+                    }
                     NavTab.FILES -> FilesPage(
                         shares = shares,
                         filesShare = filesShare,
@@ -1736,6 +1761,7 @@ private fun PeersPage(
     wgMsg: String?,
     onRefreshWg: () -> Unit,
     onConfirmRemove: (Wg.Peer) -> Unit,
+    onControl: (String) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1810,6 +1836,14 @@ private fun PeersPage(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            // Task 3.2 (v1.9): only devices advertising `input`
+                            // offer remote control; must be online.
+                            if (online && deviceHasCap(d, "input")) {
+                                TextButton(
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = { onControl(d.optString("id")) }
+                                ) { Text("Control") }
+                            }
                         }
                     }
                 }
@@ -1887,6 +1921,280 @@ private fun PeersPage(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Task 3.2 (v1.9): capabilities arrive as a JSON array on each /devices row.
+private fun deviceHasCap(d: JSONObject, cap: String): Boolean {
+    val arr = d.optJSONArray("capabilities") ?: return false
+    for (i in 0 until arr.length()) if (arr.optString(i) == cap) return true
+    return false
+}
+
+// --- Task 3.2 (v1.9): remote input — phone as touchpad + keyboard -------------
+// Drag = relative move, tap = left click, two-finger tap = right click,
+// two-finger vertical drag = scroll. Buttons/text/keys map to the v1.9
+// `input` frame kinds; the hub relays them to the target desktop.
+@Composable
+private fun ControlPage(
+    target: String,
+    online: Boolean,
+    send: (JSONObject) -> Unit,
+    onBack: () -> Unit,
+) {
+    var text by remember { mutableStateOf("") }
+    var ctrl by remember { mutableStateOf(false) }
+    var alt by remember { mutableStateOf(false) }
+    var shift by remember { mutableStateOf(false) }
+    val mods: List<String> = buildList {
+        if (ctrl) add("ctrl")
+        if (alt) add("alt")
+        if (shift) add("shift")
+    }
+    val modsKey = mods.joinToString(",")
+    val haptics = LocalHapticFeedback.current
+    val buzz = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
+
+    fun sendKind(kind: String, build: JSONObject.() -> Unit) {
+        if (!online) return
+        val f = JSONObject().put("kind", kind)
+        f.build()
+        send(f)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "ctrl-head") {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = onBack
+                ) { Text("← Back") }
+                Column(Modifier.weight(1f)) {
+                    Text(target, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        if (online) "online · remote input" else "target offline",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (online) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
+
+        if (!online) {
+            item(key = "ctrl-offline") {
+                SectionCard {
+                    EmptyRow("Target offline — controls are disabled until the desktop reconnects.")
+                }
+            }
+        }
+
+        item(key = "ctrl-touchpad") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("Touchpad")
+                SectionCard {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(280.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (online) 0.55f else 0.2f)
+                            )
+                            .pointerInput(online, modsKey) {
+                                if (!online) return@pointerInput
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downAt = android.os.SystemClock.uptimeMillis()
+                                    var lastCentroid = down.position
+                                    var moved = 0f
+                                    var maxPointers = 1
+                                    var twoFinger = false
+                                    var scrollAcc = 0f
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val pressed = event.changes.filter { it.pressed }
+                                        if (pressed.isEmpty()) break
+                                        if (pressed.size > maxPointers) maxPointers = pressed.size
+                                        var sum = Offset.Zero
+                                        for (p in pressed) sum += p.position
+                                        val centroid = sum / pressed.size.toFloat()
+                                        val d = centroid - lastCentroid
+                                        lastCentroid = centroid
+                                        moved += abs(d.x) + abs(d.y)
+                                        if (maxPointers >= 2) {
+                                            twoFinger = true
+                                            scrollAcc += d.y
+                                            val step = 28f
+                                            while (abs(scrollAcc) >= step) {
+                                                val dir = if (scrollAcc > 0) 1 else -1
+                                                send(JSONObject().put("kind", "scroll").put("dy", dir))
+                                                scrollAcc -= dir * step
+                                            }
+                                        } else if (!twoFinger) {
+                                            val dx = d.x.roundToInt()
+                                            val dy = d.y.roundToInt()
+                                            if (dx != 0 || dy != 0) {
+                                                send(JSONObject().put("kind", "move").put("dx", dx).put("dy", dy))
+                                            }
+                                        }
+                                        pressed.forEach { it.consume() }
+                                    }
+                                    val dur = android.os.SystemClock.uptimeMillis() - downAt
+                                    if (moved < 24f && dur < 400) {
+                                        send(
+                                            JSONObject().put("kind", "click")
+                                                .put("button", if (twoFinger) 2 else 1)
+                                        )
+                                        buzz()
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "drag = move · tap = left click\ntwo-finger tap = right click · two-finger drag = scroll",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "ctrl-buttons") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("Mouse buttons")
+                SectionCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            enabled = online,
+                            onClick = { sendKind("click") { put("button", 1) } }
+                        ) { Text("Left") }
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            enabled = online,
+                            onClick = { sendKind("click") { put("button", 3) } }
+                        ) { Text("Middle") }
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            enabled = online,
+                            onClick = { sendKind("click") { put("button", 2) } }
+                        ) { Text("Right") }
+                    }
+                }
+            }
+        }
+
+        item(key = "ctrl-text") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("Text")
+                SectionCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            modifier = Modifier.weight(1f),
+                            value = text,
+                            onValueChange = { text = it },
+                            singleLine = true,
+                            enabled = online,
+                            placeholder = { Text("type on the desktop…") }
+                        )
+                        Button(
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            enabled = online && text.isNotEmpty(),
+                            onClick = {
+                                val t = text
+                                text = ""
+                                sendKind("text") { put("text", t.take(1024)) }
+                            }
+                        ) { Text("Send") }
+                    }
+                }
+            }
+        }
+
+        item(key = "ctrl-keys") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader("Keys")
+                SectionCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                selected = ctrl, enabled = online,
+                                onClick = { ctrl = !ctrl }, label = { Text("Ctrl") }
+                            )
+                            FilterChip(
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                selected = alt, enabled = online,
+                                onClick = { alt = !alt }, label = { Text("Alt") }
+                            )
+                            FilterChip(
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                selected = shift, enabled = online,
+                                onClick = { shift = !shift }, label = { Text("Shift") }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            for ((label, key) in listOf(
+                                "Esc" to "Escape", "Tab" to "Tab", "Enter" to "Return", "Bksp" to "BackSpace"
+                            )) {
+                                OutlinedButton(
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                    enabled = online,
+                                    onClick = {
+                                        sendKind("key") {
+                                            put("key", key)
+                                            if (mods.isNotEmpty()) put("mods", org.json.JSONArray(mods))
+                                        }
+                                    }
+                                ) { Text(label, maxLines = 1) }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            for ((label, key) in listOf(
+                                "←" to "Left", "↑" to "Up", "↓" to "Down", "→" to "Right"
+                            )) {
+                                OutlinedButton(
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                    enabled = online,
+                                    onClick = {
+                                        sendKind("key") {
+                                            put("key", key)
+                                            if (mods.isNotEmpty()) put("mods", org.json.JSONArray(mods))
+                                        }
+                                    }
+                                ) { Text(label, maxLines = 1) }
                             }
                         }
                     }

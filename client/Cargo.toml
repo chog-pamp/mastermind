@@ -1,6 +1,6 @@
 [package]
 name = "mastermind-client"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Mastermind headless client daemon — speaks Mastermind WS protocol v1 against the hub"
 
@@ -22,6 +22,8 @@ rustls-native-certs = "0.7"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Task 3.2: raw ioctl/evdev for the uinput input backend.
+libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 toml = "0.8"
 # Task 2.2: sha-256 clip hashing for the echo-loop guard (16-hex-char prefix).

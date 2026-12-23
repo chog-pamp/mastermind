@@ -259,3 +259,42 @@ Android `when` has no else branch, the Rust daemon logs and continues).
   "Mirror notifications" toggle (default OFF) gates pushing entirely; the
   listener needs the one-time Notification-access grant (Settings →
   Notifications → Device & app notifications on GOS).
+
+## v1.9 (additive — Task 3.2: remote input relay)
+
+Fully backward compatible: old clients ignore the unknown `input` /
+`input_evt` / `input_ack` frame types (Android `when` has no else, the Rust
+daemon logs and continues).
+
+- device → hub: `input { type, id?, target, kind, ...fields }` — the sender
+  (typically the phone) asks the hub to inject ONE pointer/key event on
+  `target`. `kind` is one of:
+  - `move { dx, dy }` — relative pointer deltas, ints, |n| ≤ 1000
+  - `click { button }` — 1 = left, 2 = right, 3 = middle
+  - `scroll { dy }` — int, |n| ≤ 500 (positive = scroll down)
+  - `key { key, mods[] }` — xkb-style key name (`Return`, `BackSpace`, `Tab`,
+    `Escape`, `Up`/`Down`/`Left`/`Right`, letters, digits …); optional `mods`
+    array of up to 6 names (`ctrl`, `shift`, `alt`, `super`/`meta`)
+  - `text { text }` — type a string (1..1024 chars)
+  Bad payloads / unknown kinds → `error { code: 'bad_input' }`; the socket
+  stays up.
+- Authorization: the same per-device `cmd_acl` source→target matrix as
+  `cmd_up`. An explicit `allowed=0` row → `error { code: 'input_denied' }`
+  and nothing is relayed.
+- hub → target: `input_evt { type, id, from, kind, ... }` — the original
+  frame verbatim plus `from` (sender device id). If the target has no live
+  socket the hub answers the SENDER directly with
+  `input_ack { id, ok: false, error: 'target <id> offline' }`.
+- target → hub: `input_ack { type, id, ok, error? }` — the target reports
+  whether the injection succeeded. The hub routes it to the ORIGINATING
+  sender as `input_ack { id, ok, error? }` (pending relays expire after 10 s
+  and are dropped when either socket closes). An `input_ack` that matches no
+  pending relay → `error { code: 'unknown_input_ack' }`.
+- Capability: a client advertises `"input"` in its `hello.caps` ONLY when an
+  injection backend is available (Rust: `/dev/uinput` writable → evdev
+  virtual mouse+keyboard, else `DISPLAY` + `xdotool` → XTEST, else no cap).
+  The hub persists `hello.caps` into `devices.capabilities` on every hello;
+  `GET /devices` exposes it so the phone's PEERS page shows **Control** only
+  for online devices advertising `input`.
+- No REST endpoint — the relay is WS-only and stateless apart from the
+  short-lived pending-ack map.

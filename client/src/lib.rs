@@ -11,12 +11,14 @@
 //   DaemonState                   — shared status/presets/tx + broadcast events
 //   shares::*                     — REST list/get/put over the same mTLS identity
 //   enroll::decode_bundle         — MM1. enrollment bundle → written identity
+//   input::shared()               — remote input injection (uinput / XTEST)
 
 pub mod cache;
 pub mod clip;
 pub mod config;
 pub mod daemon;
 pub mod enroll;
+pub mod input;
 pub mod shares;
 
 pub use config::Config;

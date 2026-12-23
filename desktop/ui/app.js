@@ -38,6 +38,8 @@ async function refreshSnapshot() {
   enrolled = s.enrolled;
   $("enroll-card").classList.toggle("hidden", s.enrolled);
   $("clip-backend").textContent = s.clipBackend;
+  $("conn-input").textContent = "Remote input: " + (s.inputReady ? "ready" : "unavailable") +
+    (s.inputBackend ? " — " + s.inputBackend : "");
   if (!s.enrolled) {
     setStatus("not enrolled");
     $("conn-device").textContent = "";

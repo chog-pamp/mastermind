@@ -132,6 +132,8 @@ class MastermindService : Service() {
         // v1.7: full action catalog (shell + phone) pushed right after presets.
         @Volatile var actions: List<ActionInfo> = emptyList()
         @Volatile var lastUpResult: String? = null
+        // v1.9 (Task 3.2): result of the most recent input_ack relayed to us.
+        @Volatile var lastInputAck: JSONObject? = null
         @Volatile var instance: MastermindService? = null
 
         // v1.2 global clipboard: latest fleet clip (fan-out or catch-up) and
@@ -380,6 +382,11 @@ class MastermindService : Service() {
                         val op = frame.optString("op")
                         toast("${if (op == "put") "📄" else "🗑"} $share/$path — $from")
                     }
+                    "input_ack" -> {
+                        // v1.9 (Task 3.2): the target desktop applied (or
+                        // rejected) one of our input frames.
+                        lastInputAck = frame
+                    }
                     // hello_ok (late duplicate), hb_ok (reserved), error → ignore
                     "notify_evt" -> {
                         // v1.8 (Task 3.1): another device mirrored one of its
@@ -478,6 +485,30 @@ class MastermindService : Service() {
             true
         } catch (_: Exception) {
             ownLastClipId = null
+            false
+        }
+    }
+
+    // v1.9 (Task 3.2): send ONE remote-input event to a target device over
+    // the live socket. `fields` carries the kind + payload (dx/dy, button,
+    // key/mods, text). The hub checks cmd_acl, relays as input_evt and routes
+    // the target's input_ack back (see lastInputAck). Returns false when there
+    // is no live session.
+    fun sendInput(target: String, fields: JSONObject): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            val frame = JSONObject()
+                .put("type", "input")
+                .put("id", randomId())
+                .put("target", target)
+            val it = fields.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                frame.put(k, fields.get(k))
+            }
+            ws.send(frame.toString())
+            true
+        } catch (_: Exception) {
             false
         }
     }
