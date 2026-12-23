@@ -29,6 +29,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,6 +56,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -398,6 +401,10 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var caps by remember { mutableStateOf(MastermindService.caps) }
     var update by remember { mutableStateOf<UpdateChecker.UpdateInfo?>(null) }
     var presets by remember { mutableStateOf(MastermindService.presets) }
+    // Task 3.0 — the v1.7 action catalog (shell + phone) + editor dialog state.
+    var actions by remember { mutableStateOf(MastermindService.actions) }
+    var actionDraft by remember { mutableStateOf<ActionDraft?>(null) }
+    var actionsMsg by remember { mutableStateOf<String?>(null) }
     var upResult by remember { mutableStateOf(MastermindService.lastUpResult) }
     var fleetClip by remember { mutableStateOf(MastermindService.latestClip) }
 
@@ -428,8 +435,9 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var trust by remember { mutableStateOf<Trust.State?>(null) }
     var trustMsg by remember { mutableStateOf<String?>(null) }
     var hasLocalPin by remember { mutableStateOf(ConfigStore.hasLocalPin(ctx)) }
-    // Destructive-preset PIN prompt (Actions section).
-    var pinFor by remember { mutableStateOf<PresetInfo?>(null) }
+    // Destructive-action PIN prompt (Actions section). Holds either a catalog
+    // action (v0.13) or a legacy preset (old hub fallback).
+    var pinFor by remember { mutableStateOf<PinRequest?>(null) }
     var pinEntry by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
     // Local PIN set/clear dialog (Trust section).
@@ -609,9 +617,29 @@ fun ConfigScreen(incomingUri: Uri? = null) {
         }.start()
     }
 
+    // Task 3.0 — action catalog: REST refresh (fallback/after writes) and the
+    // run path. Destructive actions go through the same local-PIN dialog as
+    // destructive presets; the typed PIN then rides cmd_up for the hub gate.
+    fun refreshActions() {
+        Thread {
+            Actions.list(ctx)?.let { actions = it }
+        }.start()
+    }
+
+    fun runAction(a: ActionInfo) {
+        if (a.destructive && ConfigStore.hasLocalPin(ctx)) {
+            pinFor = PinRequest(a.label, a, null)
+            pinEntry = ""
+            pinError = null
+            return
+        }
+        val sent = MastermindService.instance?.sendAction(a.id) == true
+        if (!sent) Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
+    }
+
     // Fetch the trust state once on open: a 403 (this device is not an
     // enroller) is itself the signal that hides the Trust section + Enroll.
-    LaunchedEffect(Unit) { refreshTrust(); refreshShares(); refreshClips() }
+    LaunchedEffect(Unit) { refreshTrust(); refreshShares(); refreshClips(); refreshActions() }
 
     // Follow the service status + live caps while the screen is open; every
     // ~15s also refresh the Fleet card's /devices snapshot (cheap: one REST
@@ -622,6 +650,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
             status = MastermindService.status
             caps = MastermindService.caps
             presets = MastermindService.presets
+            if (MastermindService.actions.isNotEmpty()) actions = MastermindService.actions
             upResult = MastermindService.lastUpResult
             fleetClip = MastermindService.latestClip
             a11yOn = ClipboardMonitor.isEnabled(ctx)
@@ -679,11 +708,35 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                         conn = conn,
                         update = update,
                         presets = presets,
+                        actions = actions,
                         upResult = upResult,
                         connected = connected,
+                        canEnroll = canEnroll == true,
+                        actionsMsg = actionsMsg,
                         buzz = buzz,
-                        onPinFor = { p -> pinFor = p; pinEntry = ""; pinError = null },
-                        onSendCmdUp = { p -> MastermindService.instance?.sendCmdUp("rig", p.name) == true }
+                        onPinFor = { p -> pinFor = PinRequest(p.label, null, p); pinEntry = ""; pinError = null },
+                        onSendCmdUp = { p -> MastermindService.instance?.sendCmdUp("rig", p.name) == true },
+                        onRunAction = { a -> runAction(a) },
+                        onNewAction = {
+                            actionsMsg = null
+                            actionDraft = ActionDraft(
+                                target = fleet.firstOrNull()?.optString("id")?.ifBlank { "rig" } ?: "rig"
+                            )
+                        },
+                        onEditAction = { a ->
+                            actionsMsg = null
+                            actionDraft = ActionDraft(
+                                id = a.id,
+                                label = a.label,
+                                kind = a.kind,
+                                target = a.target,
+                                command = a.spec.optString("command"),
+                                runMode = a.spec.optString("run_mode", "supervised").ifBlank { "supervised" },
+                                phoneType = a.spec.optString("type", "ping").ifBlank { "ping" },
+                                params = (a.spec.optJSONObject("params") ?: JSONObject()).toString(),
+                                destructive = a.destructive,
+                            )
+                        }
                     )
                     NavTab.PEERS -> PeersPage(
                         fleet = fleet,
@@ -949,14 +1002,14 @@ fun ConfigScreen(incomingUri: Uri? = null) {
         // Task 2.0a — PIN prompt for a destructive preset tap. The PIN is
         // verified against the LOCAL stored hash first (wrong PIN never
         // leaves the device); a match rides the cmd_up payload to the hub.
-        pinFor?.let { p ->
+        pinFor?.let { req ->
             AlertDialog(
                 onDismissRequest = { pinFor = null },
                 title = { Text("PIN required") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "⚠ \"${p.label}\" is a destructive action.",
+                            "⚠ \"${req.label}\" is a destructive action.",
                             color = MaterialTheme.colorScheme.error
                         )
                         OutlinedTextField(
@@ -979,8 +1032,12 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                             if (!ConfigStore.verifyLocalPin(ctx, pinEntry)) {
                                 pinError = "wrong PIN"
                             } else {
-                                val sent = MastermindService.instance
-                                    ?.sendCmdUp("rig", p.name, pinEntry) == true
+                                val svc = MastermindService.instance
+                                val sent = if (req.action != null) {
+                                    svc?.sendAction(req.action.id, pinEntry) == true
+                                } else {
+                                    svc?.sendCmdUp("rig", req.preset?.name ?: "", pinEntry) == true
+                                }
                                 pinFor = null
                                 if (sent) buzz() else {
                                     Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
@@ -991,6 +1048,55 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                 },
                 dismissButton = {
                     TextButton(onClick = { pinFor = null }) { Text("Cancel") }
+                }
+            )
+        }
+
+        // Task 3.0 — action editor (admin only: the ＋ New action button and
+        // Edit links are hidden for non-enrollers; the hub enforces the 403).
+        actionDraft?.let { draft ->
+            val targets = fleet.map { it.optString("id") }
+                .filter { it.isNotEmpty() }
+                .ifEmpty { listOf("rig", "pixel") }
+            ActionEditorDialog(
+                draft = draft,
+                targets = targets,
+                onDismiss = { actionDraft = null },
+                onSaved = { actionDraft = null; actionsMsg = null; refreshActions() },
+                onSave = { d, done ->
+                    Thread {
+                        val spec: JSONObject
+                        if (d.kind == "shell") {
+                            spec = JSONObject()
+                                .put("command", d.command)
+                                .put("run_mode", d.runMode)
+                        } else {
+                            val params = try {
+                                JSONObject(d.params.ifBlank { "{}" })
+                            } catch (e: Exception) {
+                                done("params must be valid JSON: ${e.message}")
+                                return@Thread
+                            }
+                            spec = JSONObject().put("type", d.phoneType).put("params", params)
+                        }
+                        val err = if (d.id == null) {
+                            Actions.create(ctx, d.label.trim(), d.kind, d.target, spec, d.destructive)
+                        } else {
+                            Actions.update(
+                                ctx, d.id,
+                                JSONObject()
+                                    .put("label", d.label.trim())
+                                    .put("kind", d.kind)
+                                    .put("target", d.target)
+                                    .put("spec", spec)
+                                    .put("destructive", d.destructive)
+                            )
+                        }
+                        done(err)
+                    }.start()
+                },
+                onDelete = { id, done ->
+                    Thread { done(Actions.delete(ctx, id)) }.start()
                 }
             )
         }
@@ -1121,6 +1227,165 @@ fun ConfigScreen(incomingUri: Uri? = null) {
 }
 
 // --- HOME: connection header + status chip + update banner + Actions -----------
+
+// Task 3.0 — editor draft (null id = new action) and the PIN prompt payload.
+private data class ActionDraft(
+    val id: String? = null,
+    val label: String = "",
+    val kind: String = "shell",
+    val target: String = "",
+    val command: String = "",
+    val runMode: String = "supervised",
+    val phoneType: String = "ping",
+    val params: String = "{}",
+    val destructive: Boolean = false,
+)
+
+private data class PinRequest(
+    val label: String,
+    val action: ActionInfo?,
+    val preset: PresetInfo?,
+)
+
+private val PHONE_CAPS = listOf(
+    "ping", "notify", "open_url", "flashlight", "volume", "dnd",
+    "clipboard_write", "shizuku",
+)
+
+// Admin-only (can_enroll) action editor: label, kind, target picker, shell
+// command + run_mode, phone capability + params JSON, destructive toggle,
+// plus Delete when editing an existing action.
+@Composable
+private fun ActionEditorDialog(
+    draft: ActionDraft,
+    targets: List<String>,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+    onSave: (ActionDraft, (String?) -> Unit) -> Unit,
+    onDelete: (String, (String?) -> Unit) -> Unit,
+) {
+    var label by remember { mutableStateOf(draft.label) }
+    var kind by remember { mutableStateOf(if (draft.kind == "phone") "phone" else "shell") }
+    var target by remember {
+        mutableStateOf(draft.target.ifBlank { targets.firstOrNull() ?: "rig" })
+    }
+    var command by remember { mutableStateOf(draft.command) }
+    var runMode by remember { mutableStateOf(draft.runMode.ifBlank { "supervised" }) }
+    var phoneType by remember { mutableStateOf(draft.phoneType.ifBlank { "ping" }) }
+    var params by remember { mutableStateOf(draft.params.ifBlank { "{}" }) }
+    var destructive by remember { mutableStateOf(draft.destructive) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    val current = {
+        ActionDraft(
+            id = draft.id, label = label, kind = kind, target = target,
+            command = command, runMode = runMode, phoneType = phoneType,
+            params = params, destructive = destructive,
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(if (draft.id == null) "New action" else "Edit action") },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = label, onValueChange = { label = it },
+                    label = { Text("Label") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("Kind", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (k in listOf("shell", "phone")) {
+                        FilterChip(selected = kind == k, onClick = { kind = k }, label = { Text(k) })
+                    }
+                }
+                Text("Target", style = MaterialTheme.typography.labelMedium)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (t in targets) {
+                        FilterChip(selected = target == t, onClick = { target = t }, label = { Text(t) })
+                    }
+                }
+                if (kind == "shell") {
+                    OutlinedTextField(
+                        value = command, onValueChange = { command = it },
+                        label = { Text("Shell command") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Run mode", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (m in listOf("supervised", "detached")) {
+                            FilterChip(selected = runMode == m, onClick = { runMode = m }, label = { Text(m) })
+                        }
+                    }
+                } else {
+                    Text("Phone capability", style = MaterialTheme.typography.labelMedium)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (c in PHONE_CAPS) {
+                            FilterChip(selected = phoneType == c, onClick = { phoneType = c }, label = { Text(c) })
+                        }
+                    }
+                    OutlinedTextField(
+                        value = params, onValueChange = { params = it },
+                        label = { Text("Params (JSON)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Destructive (PIN required)",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(checked = destructive, onCheckedChange = { destructive = it })
+                }
+                error?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && label.isNotBlank() && (kind != "shell" || command.isNotBlank()),
+                onClick = {
+                    busy = true
+                    error = null
+                    onSave(current()) { err ->
+                        busy = false
+                        if (err == null) onSaved() else error = err
+                    }
+                }
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            Row {
+                if (draft.id != null) {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            busy = true
+                            error = null
+                            onDelete(draft.id) { err ->
+                                busy = false
+                                if (err == null) onSaved() else error = err
+                            }
+                        },
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        )
+                    ) { Text("Delete") }
+                }
+                TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
+}
+
 @Composable
 private fun HomePage(
     ctx: Context,
@@ -1129,11 +1394,17 @@ private fun HomePage(
     conn: ConnState,
     update: UpdateChecker.UpdateInfo?,
     presets: List<PresetInfo>,
+    actions: List<ActionInfo>,
     upResult: String?,
     connected: Boolean,
+    canEnroll: Boolean,
+    actionsMsg: String?,
     buzz: () -> Unit,
     onPinFor: (PresetInfo) -> Unit,
     onSendCmdUp: (PresetInfo) -> Boolean,
+    onRunAction: (ActionInfo) -> Unit,
+    onNewAction: () -> Unit,
+    onEditAction: (ActionInfo) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1240,39 +1511,88 @@ private fun HomePage(
             }
         }
 
-        // Actions — the old "Rig commands" (renamed; user-defined actions are
-        // a planned Task 3.0 build on top of this same section).
+        // Actions (Task 3.0, protocol v1.7): the hub pushes the full catalog
+        // (shell + phone) after presets. Grouped by target, Run buttons, admin
+        // (can_enroll) gets ＋ New action + Edit. Legacy presets render ONLY
+        // when the catalog is empty (old hub / offline fallback).
         item(key = "actions") {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionHeader("Actions")
-                SectionCard {
-                    if (presets.isEmpty()) {
-                        EmptyRow("No actions yet — the hub pushes the catalog after connect.")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SectionHeader("Actions", Modifier.weight(1f))
+                    if (canEnroll) {
+                        TextButton(onClick = onNewAction) { Text("＋ New action") }
                     }
-                    // Preset shell commands on other devices (hub pushes the
-                    // catalog after hello; tapping sends cmd_up, result
-                    // arrives as ack_up). DESTRUCTIVE presets (⚠) ask for the
-                    // local PIN first — the typed PIN is checked against the
-                    // locally stored hash and then rides inside the cmd_up
-                    // payload for the hub's target-side check.
-                    for (p in presets) {
-                        OutlinedButton(
-                            onClick = {
-                                if (p.destructive && ConfigStore.hasLocalPin(ctx)) {
-                                    onPinFor(p)
-                                } else if (!onSendCmdUp(p)) {
-                                    Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    buzz()
+                }
+                SectionCard {
+                    if (actions.isNotEmpty()) {
+                        for ((target, list) in actions.groupBy { it.target }) {
+                            Text(
+                                "target: $target",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            for (a in list) {
+                                val kindLine = if (a.kind == "shell")
+                                    "shell · " + a.spec.optString("run_mode", "supervised")
+                                else
+                                    "phone · " + a.spec.optString("type", "?")
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onRunAction(a) },
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                        colors = if (a.destructive) ButtonDefaults.outlinedButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        ) else ButtonDefaults.outlinedButtonColors()
+                                    ) {
+                                        Column {
+                                            Text((if (a.destructive) "⚠ " else "") + a.label)
+                                            Text(
+                                                kindLine,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    }
+                                    if (canEnroll) {
+                                        TextButton(onClick = { onEditAction(a) }) { Text("Edit") }
+                                    }
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            colors = if (p.destructive) ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error
-                            ) else ButtonDefaults.outlinedButtonColors()
-                        ) {
-                            Text(if (p.destructive) "⚠ ${p.label}" else p.label)
+                            }
                         }
+                    } else if (presets.isEmpty()) {
+                        EmptyRow("No actions yet — the hub pushes the catalog after connect.")
+                    } else {
+                        // Legacy fallback (pre-v1.7 hub): preset shell commands.
+                        for (p in presets) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (p.destructive && ConfigStore.hasLocalPin(ctx)) {
+                                        onPinFor(p)
+                                    } else if (!onSendCmdUp(p)) {
+                                        Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        buzz()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                colors = if (p.destructive) ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ) else ButtonDefaults.outlinedButtonColors()
+                            ) {
+                                Text(if (p.destructive) "⚠ ${p.label}" else p.label)
+                            }
+                        }
+                    }
+                    actionsMsg?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                     upResult?.let {
                         Text(

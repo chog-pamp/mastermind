@@ -194,3 +194,42 @@ Fully backward compatible:
     material (publicKey only); POST returns the NEW peer's config (private key
     + PSK included) for the caller to relay. DELETE refuses peers whose address
     belongs to an inventory device (devices.wg_ip) or the reserved 10.8.0.1.
+
+## v1.7 (additive — Task 3.0: user-defined ACTIONS, shell + phone)
+
+Fully backward compatible; the legacy `presets` frame and `cmd_up {preset}`
+keep working unchanged.
+
+- hub → device, pushed right after `hello_ok`:
+  1. `presets { type, presets: [{ name, label, destructive }] }` — LEGACY
+     shape, now DERIVED from the enabled shell actions (name = action id).
+     Pre-0.13 clients keep rendering the same rig commands.
+  2. `actions { type, actions: [{ id, label, kind, target, spec, destructive,
+     enabled, created_by, created_at }] }` — the full catalog (shell + phone).
+     `kind` is 'shell' | 'phone'. `spec` is an object: shell `{command,
+     run_mode: 'supervised'|'detached'}`; phone `{type, params}` where `type`
+     is one of the native Android actions (ping, notify, open_url, flashlight,
+     volume, dnd, clipboard_write, shizuku, tasker.*) and `params` is its
+     payload.
+  Frame order stays the HARD RULE: hello_ok → presets → actions → clip
+  catch-up. Old clients ignore the unknown `actions` frame type.
+- device → hub: `cmd_up { type, id?, action: '<slug>', pin? }` — run an action
+  from the catalog on the action's own target (no `target` field needed; the
+  hub resolves it). Resolution order: `actions` table first (enabled rows),
+  then the legacy `presets.json` fallback by the same name. ACL is the same
+  `cmd_acl` source→target denial matrix; destructive actions use the same
+  hub-side scrypt PIN gate against the TARGET's pin_hash.
+  - shell supervised: `cmd { type:'shell', payload:{ command } }` to the
+    target, synchronous, 4 KB output cap, 30 s ack SLA (unchanged rig path).
+  - shell detached: the hub wraps the command as
+    `nohup sh -c '<command>' >/dev/null 2>&1 &`; the ack returns immediately.
+  - phone: `cmd { type: <spec.type>, payload: <spec.params> }` to the target.
+  - result: `ack_up { type, id, ok, result }` back to the requester, exactly
+    as v1.1.
+- REST (device-auth; writes require can_enroll=1):
+  - `GET /actions` → `{ actions: [...] }` (full catalog, any device).
+  - `POST /actions { label, kind, target, spec, destructive?, enabled? }` —
+    slug id auto-derived from the label (unique `-2` suffix on collision);
+    validates kind, spec shape and that the target device exists.
+  - `PATCH /actions/:id` — partial update (same validation).
+  - `DELETE /actions/:id`.

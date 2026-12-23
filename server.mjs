@@ -162,6 +162,50 @@ function migrate009() {
 }
 migrate009();
 
+// Task 3.0 (v0.13.0): user-defined ACTIONS (see migrations/010-actions.sql).
+// One row per action: shell (command + run_mode) or phone (native Android
+// action type + params). Seeds ONCE from presets.json (shell, target rig)
+// plus two premade phone actions on pixel — a config flag guards the seed so
+// later admin edits/deletes survive restarts. The presets.json fallback in
+// cmd_up keeps old clients/names working regardless.
+function migrate010() {
+  db.exec(`CREATE TABLE IF NOT EXISTS actions (
+    id          TEXT PRIMARY KEY,
+    label       TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('shell','phone')),
+    target      TEXT NOT NULL,
+    spec        TEXT NOT NULL,
+    destructive INTEGER NOT NULL DEFAULT 0,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_by  TEXT,
+    created_at  TEXT NOT NULL)`);
+  if (db.prepare('SELECT 1 FROM config WHERE key = ?').get('actions_seeded_v010')) return;
+  const tx = db.transaction(() => {
+    const ins = db.prepare(`INSERT OR IGNORE INTO actions
+      (id, label, kind, target, spec, destructive, enabled, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`);
+    const { presets = [] } = loadPresets();
+    const ts = new Date().toISOString();
+    for (const p of presets) {
+      if (!p || typeof p.name !== 'string' || typeof p.command !== 'string') continue;
+      const id = slugifyActionId(p.name) || p.name;
+      ins.run(id, p.label || p.name, 'shell', 'rig',
+        JSON.stringify({ command: p.command, run_mode: 'supervised' }),
+        p.destructive === true ? 1 : 0, 'system', ts);
+    }
+    // Premade phone actions (phonebox-esque), targeting the phone.
+    ins.run('flashlight', 'Flashlight', 'phone', 'pixel',
+      JSON.stringify({ type: 'flashlight', params: { on: true } }), 0, 'system', ts);
+    ins.run('ping', 'Ping', 'phone', 'pixel',
+      JSON.stringify({ type: 'ping', params: {} }), 0, 'system', ts);
+    db.prepare('INSERT INTO config (key, value) VALUES (?, ?)')
+      .run('actions_seeded_v010', ts);
+  });
+  tx();
+  console.log('[mastermind] actions seeded: shell presets (rig) + flashlight/ping (pixel)');
+}
+migrate010();
+
 // Folder root for every share (created at boot above; gitignored).
 const SHARES_ROOT = join(ROOT, 'data', 'shares');
 
@@ -298,6 +342,77 @@ function loadPresets() {
   catch { return { acl: {}, presets: [] }; }
 }
 
+// --- Task 3.0: actions (user-defined shell + phone commands) -----------------
+// A slug from a human label: lowercase, non-alnum → '-', max 32 chars. The
+// unique suffix (action-2, action-3…) is added by the caller at INSERT time.
+function slugifyActionId(label) {
+  const s = String(label || '').toLowerCase()
+    .normalize('NFKD').replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '').slice(0, 32).replace(/-+$/g, '');
+  return s;
+}
+
+const PHONE_ACTION_TYPES = new Set([
+  'ping', 'notify', 'open_url', 'flashlight', 'volume', 'dnd',
+  'clipboard_write', 'shizuku',
+]);
+
+// Returns null when the spec is valid, else an error string. Kind is assumed
+// already validated. Shell: {command, run_mode?}; phone: {type, params?}.
+function validateActionSpec(kind, spec) {
+  if (typeof spec !== 'object' || spec === null || Array.isArray(spec)) {
+    return 'spec must be a JSON object';
+  }
+  if (kind === 'shell') {
+    if (typeof spec.command !== 'string' || spec.command.trim().length === 0 ||
+        spec.command.length > 4096) {
+      return 'shell spec requires command:string (1..4096 chars)';
+    }
+    if (spec.run_mode !== undefined && spec.run_mode !== 'supervised' && spec.run_mode !== 'detached') {
+      return "shell spec run_mode must be 'supervised' or 'detached'";
+    }
+    return null;
+  }
+  if (typeof spec.type !== 'string' || spec.type.length === 0 || spec.type.length > 64) {
+    return 'phone spec requires type:string';
+  }
+  if (!PHONE_ACTION_TYPES.has(spec.type) && !spec.type.startsWith('tasker.')) {
+    return `unsupported phone type: ${spec.type}`;
+  }
+  if (spec.params !== undefined &&
+      (typeof spec.params !== 'object' || spec.params === null || Array.isArray(spec.params))) {
+    return 'phone spec params must be a JSON object';
+  }
+  return null;
+}
+
+// Normalize a validated spec to its stored shape (defaults applied).
+function normalizeActionSpec(kind, spec) {
+  if (kind === 'shell') {
+    return { command: spec.command, run_mode: spec.run_mode || 'supervised' };
+  }
+  return { type: spec.type, params: spec.params || {} };
+}
+
+function actionRow(r) {
+  let spec = {};
+  try { spec = JSON.parse(r.spec || '{}'); } catch { spec = {}; }
+  return {
+    id: r.id, label: r.label, kind: r.kind, target: r.target, spec,
+    destructive: r.destructive === 1, enabled: r.enabled === 1,
+    created_by: r.created_by ?? null, created_at: r.created_at,
+  };
+}
+
+const listActions = db.prepare('SELECT * FROM actions ORDER BY target, kind, label, id');
+const getActionStmt = db.prepare('SELECT * FROM actions WHERE id = ?');
+
+// Single-quote a string for /bin/sh (detached wrapping only — the command
+// itself is the admin's, this just prevents quote breakage of the nohup wrapper).
+function shellQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
 // Mark a command terminal in the commands table.
 const setCmd = db.prepare('UPDATE commands SET status = ?, result = ?, done_at = ? WHERE cmd_id = ?');
 function finalizeCmd(id, status, result) {
@@ -396,19 +511,30 @@ function onConnection(ws, cnDevice) {
       // it). v1.1's preset catalog (names + labels only) goes second — old
       // clients that read strictly one frame are unaffected by later frames.
       sendFrame(ws, { type: 'hello_ok', heartbeat_interval: HEARTBEAT_INTERVAL });
-      const { presets = [] } = loadPresets();
-      // v1.3: the catalog now also carries `destructive` so clients can gate
-      // the tap with a PIN prompt before the cmd_up leaves the device.
+      // v1.7 (Task 3.0): the legacy `presets` frame is DERIVED from the enabled
+      // shell actions (old shape: name + label + destructive) so pre-0.13
+      // clients keep rendering the rig commands unchanged. Then the new
+      // `actions` frame carries the full catalog (shell + phone).
+      const shellActions = listActions.all().map(actionRow)
+        .filter(a => a.enabled && a.kind === 'shell');
+      const legacyPresets = shellActions.length > 0
+        ? shellActions.map(a => ({
+            name: a.id, label: a.label, destructive: a.destructive === true,
+          }))
+        : (loadPresets().presets || []).map(p => ({
+            name: p.name, label: p.label, destructive: p.destructive === true,
+          }));
+      sendFrame(ws, { type: 'presets', presets: legacyPresets });
+      // v1.7: full action catalog (shell + phone), AFTER presets. Old clients
+      // ignore the unknown frame type (verified: Android `when` has no else,
+      // the Rust client logs and continues).
       sendFrame(ws, {
-        type: 'presets',
-        presets: presets.map(p => ({
-          name: p.name, label: p.label, destructive: p.destructive === true,
-        })),
+        type: 'actions',
+        actions: listActions.all().map(actionRow).filter(a => a.enabled),
       });
-      // v1.2 catch-up: after hello_ok + presets (frame-order HARD RULE), the
-      // newest known clip follows so a reconnecting device is current at once.
-      // Old clients ignore unknown frame types (Android `when` has no default
-      // crash; the Rust client logs "unknown frame type").
+      // v1.2 catch-up: after hello_ok + presets (+ actions) — frame-order HARD
+      // RULE — the newest known clip follows so a reconnecting device is
+      // current at once. Old clients ignore unknown frame types.
       const latestClip = db.prepare(
         'SELECT id, from_device, text FROM clip_history ORDER BY created_at DESC, rowid DESC LIMIT 1'
       ).get();
@@ -449,34 +575,54 @@ function onConnection(ws, cnDevice) {
         // Also: a preset flagged `destructive: true` targeting a device with a
         // pin_hash set REQUIRES msg.pin (scrypt-verified here, hub-side — the
         // PIN never reaches the target device or any log).
+        // v1.7 (Task 3.0): cmd_up now accepts `action:<slug>` — an actions-table
+        // row (shell OR phone) resolved hub-side. `target` is optional for an
+        // action (the row owns it). The legacy `preset:<name>` shape still
+        // works: actions table first, then presets.json fallback (compat).
         const upId = (typeof msg.id === 'string' && msg.id.length > 0) ? msg.id : randomUUID();
-        const target = typeof msg.target === 'string' ? msg.target : '';
+        const targetReq = typeof msg.target === 'string' ? msg.target : '';
         const presetName = typeof msg.preset === 'string' ? msg.preset : '';
-        const { presets = [] } = loadPresets();
-        const preset = presets.find(p => p.name === presetName);
+        const actionName = typeof msg.action === 'string' ? msg.action : '';
+        const lookup = actionName || presetName;
+        let action = null;
+        let preset = null;
+        let target = targetReq;
+        if (lookup) {
+          const row = getActionStmt.get(lookup);
+          if (row && row.enabled === 1) {
+            action = actionRow(row);
+            target = action.target;
+          } else {
+            const { presets = [] } = loadPresets();
+            preset = presets.find(p => p.name === lookup);
+          }
+        }
         const denied = target
           ? !!db.prepare(
               'SELECT 1 FROM cmd_acl WHERE source_device = ? AND target_device = ? AND allowed = 0'
             ).get(deviceId, target)
           : false;
-        if (!target || !preset || denied) {
-          const err = !target
-            ? 'missing target'
-            : !preset
-              ? `unknown preset: ${presetName || '(none)'}`
-              : `target ${target} denied for ${deviceId} (cmd_acl)`;
-          app.log.warn({ from: deviceId, to: target, preset: presetName }, `cmd_up denied: ${err}`);
+        if (!target || (!action && !preset) || denied) {
+          const err = !lookup
+            ? 'missing action'
+            : !target
+              ? 'missing target'
+              : (!action && !preset)
+                ? (actionName ? `unknown action: ${lookup}` : `unknown preset: ${lookup}`)
+                : `target ${target} denied for ${deviceId} (cmd_acl)`;
+          app.log.warn({ from: deviceId, to: target, action: lookup }, `cmd_up denied: ${err}`);
           return sendFrame(ws, { type: 'ack_up', id: upId, ok: false, result: { error: err } });
         }
+        const destructive = action ? action.destructive === true : preset.destructive === true;
         const upResult = { error: '' };
-        if (preset.destructive === true && hasPin(target)) {
+        if (destructive && hasPin(target)) {
           const stored = getDeviceTrust.get(target).pin_hash;
           const pin = typeof msg.pin === 'string' ? msg.pin : '';
-          if (!pin) upResult.error = 'pin required for destructive preset';
+          if (!pin) upResult.error = 'pin required for destructive action';
           else if (!verifyPin(pin, stored)) upResult.error = 'pin invalid';
           if (upResult.error) {
             app.log.warn(
-              { from: deviceId, to: target, preset: presetName },
+              { from: deviceId, to: target, action: lookup },
               `cmd_up pin gate: ${upResult.error}`);
             return sendFrame(ws, {
               type: 'ack_up', id: upId, ok: false, result: upResult,
@@ -490,9 +636,24 @@ function onConnection(ws, cnDevice) {
             result: { error: `target ${target} offline` },
           });
         }
-        app.log.info({ from: deviceId, to: target, preset: presetName }, 'cmd_up dispatch');
-        dispatch(target, 'shell', { command: preset.command })
-          .then(({ status, result }) =>
+        app.log.info(
+          { from: deviceId, to: target, action: lookup, kind: action?.kind ?? 'shell' },
+          'cmd_up dispatch');
+        let run;
+        if (action && action.kind === 'phone') {
+          // Phone action: the spec.type is the native Android action name and
+          // spec.params its payload — identical to a direct cmd frame.
+          run = dispatch(target, action.spec.type, action.spec.params || {});
+        } else if (action) {
+          const mode = action.spec.run_mode === 'detached' ? 'detached' : 'supervised';
+          const command = mode === 'detached'
+            ? `nohup sh -c ${shellQuote(action.spec.command)} >/dev/null 2>&1 &`
+            : action.spec.command;
+          run = dispatch(target, 'shell', { command });
+        } else {
+          run = dispatch(target, 'shell', { command: preset.command });
+        }
+        run.then(({ status, result }) =>
             sendFrame(ws, { type: 'ack_up', id: upId, ok: status === 'acked', result }))
           .catch(e => sendFrame(ws, {
             type: 'ack_up', id: upId, ok: false, result: { error: e.message },
@@ -973,6 +1134,93 @@ app.delete('/clips/:id', { preHandler: deviceAuth }, async (req, reply) => {
   if (!row) return reply.code(404).send({ error: 'unknown clip' });
   db.prepare('DELETE FROM clip_history WHERE id = ?').run(req.params.id);
   app.log.info({ by: req.device, clip: req.params.id }, 'clip deleted');
+  return { ok: true, id: req.params.id };
+});
+
+// --- Task 3.0 (v0.13.0): actions catalog REST --------------------------------
+// GET is any-device (every client renders the catalog); ALL writes require
+// can_enroll (the same enroller gate as /trust and /shares). Validation is
+// strict: kind ∈ shell|phone, target must exist, shell needs a command +
+// run_mode, phone needs a supported native type + object params. The id is a
+// slug derived from the label (unique suffix on collision).
+
+app.get('/actions', { preHandler: deviceAuth }, async () => ({
+  actions: listActions.all().map(actionRow),
+}));
+
+app.post('/actions', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const b = req.body || {};
+  const label = typeof b.label === 'string' ? b.label.trim() : '';
+  if (!label || label.length > 80) {
+    return reply.code(400).send({ error: 'label must be a string (1..80 chars)' });
+  }
+  if (b.kind !== 'shell' && b.kind !== 'phone') {
+    return reply.code(400).send({ error: "kind must be 'shell' or 'phone'" });
+  }
+  if (typeof b.target !== 'string' || !db.prepare('SELECT 1 FROM devices WHERE id = ?').get(b.target)) {
+    return reply.code(400).send({ error: `unknown target: ${String(b.target)}` });
+  }
+  const specErr = validateActionSpec(b.kind, b.spec);
+  if (specErr) return reply.code(400).send({ error: specErr });
+  const spec = normalizeActionSpec(b.kind, b.spec);
+  const destructive = b.destructive === true ? 1 : 0;
+  const enabled = b.enabled === false ? 0 : 1;
+  // Unique slug: base, then base-2 … base-99.
+  const base = slugifyActionId(label) || 'action';
+  let id = base;
+  for (let n = 2; getActionStmt.get(id) && n < 100; n++) id = `${base}-${n}`;
+  if (getActionStmt.get(id)) {
+    return reply.code(409).send({ error: `could not allocate a unique id for '${label}'` });
+  }
+  db.prepare(`INSERT INTO actions
+    (id, label, kind, target, spec, destructive, enabled, created_by, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, label, b.kind, b.target, JSON.stringify(spec), destructive, enabled,
+      req.device, nowIso());
+  app.log.info({ by: req.device, action: id, kind: b.kind, target: b.target }, 'action created');
+  return reply.code(201).send({ ok: true, action: actionRow(getActionStmt.get(id)) });
+});
+
+app.patch('/actions/:id', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const row = getActionStmt.get(req.params.id);
+  if (!row) return reply.code(404).send({ error: 'unknown action' });
+  const b = req.body || {};
+  const label = b.label !== undefined
+    ? (typeof b.label === 'string' ? b.label.trim() : '')
+    : row.label;
+  if (!label || label.length > 80) {
+    return reply.code(400).send({ error: 'label must be a string (1..80 chars)' });
+  }
+  const kind = b.kind !== undefined ? b.kind : row.kind;
+  if (kind !== 'shell' && kind !== 'phone') {
+    return reply.code(400).send({ error: "kind must be 'shell' or 'phone'" });
+  }
+  const target = b.target !== undefined ? b.target : row.target;
+  if (typeof target !== 'string' || !db.prepare('SELECT 1 FROM devices WHERE id = ?').get(target)) {
+    return reply.code(400).send({ error: `unknown target: ${String(target)}` });
+  }
+  let specIn;
+  if (b.spec !== undefined) specIn = b.spec;
+  else { try { specIn = JSON.parse(row.spec || '{}'); } catch { specIn = {}; } }
+  const specErr = validateActionSpec(kind, specIn);
+  if (specErr) return reply.code(400).send({ error: specErr });
+  const spec = normalizeActionSpec(kind, specIn);
+  const destructive = b.destructive !== undefined
+    ? (b.destructive === true ? 1 : 0) : row.destructive;
+  const enabled = b.enabled !== undefined
+    ? (b.enabled === false ? 0 : 1) : row.enabled;
+  db.prepare(`UPDATE actions SET label = ?, kind = ?, target = ?, spec = ?,
+              destructive = ?, enabled = ? WHERE id = ?`)
+    .run(label, kind, target, JSON.stringify(spec), destructive, enabled, req.params.id);
+  app.log.info({ by: req.device, action: req.params.id }, 'action updated');
+  return { ok: true, action: actionRow(getActionStmt.get(req.params.id)) };
+});
+
+app.delete('/actions/:id', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const row = getActionStmt.get(req.params.id);
+  if (!row) return reply.code(404).send({ error: 'unknown action' });
+  db.prepare('DELETE FROM actions WHERE id = ?').run(req.params.id);
+  app.log.info({ by: req.device, action: req.params.id }, 'action deleted');
   return { ok: true, id: req.params.id };
 });
 

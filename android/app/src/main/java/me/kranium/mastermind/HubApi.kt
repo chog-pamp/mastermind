@@ -152,3 +152,93 @@ object Clips {
         e.message
     }
 }
+
+// --- Task 3.0 (v0.13.0): user-defined actions catalog ------------------------
+// GET /actions is any-device; writes are can_enroll-gated hub-side (a 403
+// surfaces as the error string the editor dialog shows). Specs ride as JSON:
+// shell {command, run_mode}; phone {type, params}.
+object Actions {
+
+    private fun call(ctx: Context, req: Request): String {
+        val cfg = ConfigStore.load(ctx)
+        val mtls = CertAuth.build(ctx)
+        val http = mtls ?: OkHttpClient()
+        val b = if (mtls == null) req.newBuilder().header("x-client-cn", cfg.deviceId) else req.newBuilder()
+        http.newCall(b.build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw Exception("hub said HTTP ${resp.code}: ${body.take(200)}")
+            return body
+        }
+    }
+
+    private fun parse(o: JSONObject): ActionInfo? {
+        val id = o.optString("id")
+        if (id.isEmpty()) return null
+        return ActionInfo(
+            id = id,
+            label = o.optString("label"),
+            kind = o.optString("kind"),
+            target = o.optString("target"),
+            spec = o.optJSONObject("spec") ?: JSONObject(),
+            destructive = o.optBoolean("destructive"),
+        )
+    }
+
+    /** GET /actions → full catalog; null on any failure (UI keeps last data). */
+    fun list(ctx: Context): List<ActionInfo>? = try {
+        val cfg = ConfigStore.load(ctx)
+        val body = call(ctx, Request.Builder().url(cfg.httpBase() + "/actions").get().build())
+        val arr = JSONObject(body).optJSONArray("actions") ?: JSONArray()
+        val rows = ArrayList<ActionInfo>(arr.length())
+        for (i in 0 until arr.length()) parse(arr.getJSONObject(i))?.let { rows.add(it) }
+        rows
+    } catch (_: Exception) {
+        null
+    }
+
+    /** POST /actions. Returns null on success, error text otherwise. */
+    fun create(ctx: Context, label: String, kind: String, target: String,
+               spec: JSONObject, destructive: Boolean): String? = try {
+        val cfg = ConfigStore.load(ctx)
+        val body = JSONObject()
+            .put("label", label)
+            .put("kind", kind)
+            .put("target", target)
+            .put("spec", spec)
+            .put("destructive", destructive)
+        call(
+            ctx,
+            Request.Builder()
+                .url(cfg.httpBase() + "/actions")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+        )
+        null
+    } catch (e: Exception) {
+        e.message
+    }
+
+    /** PATCH /actions/:id. Returns null on success, error text otherwise. */
+    fun update(ctx: Context, id: String, body: JSONObject): String? = try {
+        val cfg = ConfigStore.load(ctx)
+        call(
+            ctx,
+            Request.Builder()
+                .url(cfg.httpBase() + "/actions/$id")
+                .patch(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+        )
+        null
+    } catch (e: Exception) {
+        e.message
+    }
+
+    /** DELETE /actions/:id. Returns null on success, error text otherwise. */
+    fun delete(ctx: Context, id: String): String? = try {
+        val cfg = ConfigStore.load(ctx)
+        call(ctx, Request.Builder().url(cfg.httpBase() + "/actions/$id").delete().build())
+        null
+    } catch (e: Exception) {
+        e.message
+    }
+}

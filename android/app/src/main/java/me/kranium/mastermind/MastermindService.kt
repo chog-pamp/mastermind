@@ -55,6 +55,18 @@ import rikka.shizuku.Shizuku
 // (destructive presets are PIN-gated in the UI before the cmd_up is sent).
 data class PresetInfo(val name: String, val label: String, val destructive: Boolean)
 
+// Task 3.0 (v1.7) — one row of the `actions` catalog frame: shell (rig
+// command + run_mode) or phone (native action type + params). `spec` is the
+// raw JSON object so the editor can round-trip command/run_mode/type/params.
+data class ActionInfo(
+    val id: String,
+    val label: String,
+    val kind: String,
+    val target: String,
+    val spec: JSONObject,
+    val destructive: Boolean,
+)
+
 // Mastermind Android client (Task 1.4b) — foreground service speaking the
 // Mastermind WS protocol v1 (docs/PROTOCOL.md), same cycle as the Rust
 // reference client (client/src/main.rs):
@@ -107,6 +119,8 @@ class MastermindService : Service() {
         // cmd_up result. v1.3 (Task 2.0a): the catalog carries a `destructive`
         // flag — destructive presets get a PIN prompt before the cmd_up.
         @Volatile var presets: List<PresetInfo> = emptyList()
+        // v1.7: full action catalog (shell + phone) pushed right after presets.
+        @Volatile var actions: List<ActionInfo> = emptyList()
         @Volatile var lastUpResult: String? = null
         @Volatile var instance: MastermindService? = null
 
@@ -284,6 +298,29 @@ class MastermindService : Service() {
                         }
                         presets = list
                     }
+                    "actions" -> {
+                        // v1.7: full action catalog (shell + phone), AFTER
+                        // presets. Old clients never see this branch.
+                        val arr = frame.optJSONArray("actions") ?: JSONArray()
+                        val list = ArrayList<ActionInfo>(arr.length())
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            val id = o.optString("id")
+                            if (id.isNotEmpty()) {
+                                list.add(
+                                    ActionInfo(
+                                        id = id,
+                                        label = o.optString("label"),
+                                        kind = o.optString("kind"),
+                                        target = o.optString("target"),
+                                        spec = o.optJSONObject("spec") ?: JSONObject(),
+                                        destructive = o.optBoolean("destructive"),
+                                    )
+                                )
+                            }
+                        }
+                        actions = list
+                    }
                     "ack_up" -> {
                         // v1.1: terminal result of a preset command we asked for.
                         val res = frame.optJSONObject("result")?.toString() ?: "no result"
@@ -358,6 +395,24 @@ class MastermindService : Service() {
                 .put("id", randomId())
                 .put("target", target)
                 .put("preset", preset)
+            if (!pin.isNullOrBlank()) frame.put("pin", pin)
+            ws.send(frame.toString())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // v1.7 (Task 3.0): run an ACTION from the catalog (shell or phone). The
+    // hub resolves the slug, owns the target, checks cmd_acl and the
+    // destructive PIN gate (same pin field as the legacy path).
+    fun sendAction(actionId: String, pin: String? = null): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            val frame = JSONObject()
+                .put("type", "cmd_up")
+                .put("id", randomId())
+                .put("action", actionId)
             if (!pin.isNullOrBlank()) frame.put("pin", pin)
             ws.send(frame.toString())
             true
