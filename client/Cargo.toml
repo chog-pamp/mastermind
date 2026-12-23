@@ -1,6 +1,6 @@
 [package]
 name = "mastermind-client"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 description = "Mastermind headless client daemon — speaks Mastermind WS protocol v1 against the hub"
 

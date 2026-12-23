@@ -301,10 +301,29 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
         .ws_url()
         .into_client_request()
         .map_err(|e| { eprintln!("[client] bad hub url {}: {e}", cfg.ws_url()); false })?;
+    // Task 3.3: the hub parses CN= out of a forwarded subject DN (Caddy sets
+    // this header in production; a direct loopback connection sends the same
+    // shape so the legacy x-client-cn path stays usable for local tests).
     request.headers_mut().insert(
         HeaderName::from_static("x-client-cn"),
-        cfg.device_id.parse().expect("device id is a valid header value"),
+        format!("CN={}", cfg.device_id)
+            .parse()
+            .expect("device id is a valid header value"),
     );
+    // Task 3.3: direct loopback hub connections need the proxy secret header
+    // (production goes through Caddy, which injects it after mTLS).
+    let proxy_secret = cfg
+        .proxy_secret
+        .clone()
+        .or_else(|| std::env::var("MIND_PROXY_SECRET").ok())
+        .filter(|s| !s.is_empty());
+    if let Some(secret) = proxy_secret {
+        if let Ok(v) = secret.parse() {
+            request
+                .headers_mut()
+                .insert(HeaderName::from_static("x-mind-proxy"), v);
+        }
+    }
 
     // Task 1.7: TLS mode builds a rustls client config with the device
     // identity (client cert CN = device id). Plain mode keeps the LAN fallback.
@@ -343,6 +362,13 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
     let mut hello_caps = cfg.caps.clone();
     if input_on && !hello_caps.iter().any(|c| c == "input") {
         hello_caps.push("input".into());
+    }
+    // Task 3.3 (v1.10): same for `screen` — only when a capture backend exists
+    // (X11 ffmpeg/import or Wayland grim). The phone keys its View screen
+    // button on this cap.
+    let screen_on = crate::screen::available();
+    if screen_on && !hello_caps.iter().any(|c| c == "screen") {
+        hello_caps.push("screen".into());
     }
     // Handshake: hello within 5 s of connect (hub closes 4401 otherwise).
     send_json(
@@ -413,8 +439,57 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
     let mut clip_poll = tokio::time::interval(Duration::from_secs(2));
     clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // Task 3.3 (v1.10): screen capture. `watching` flips on `screen_watch {on}`
+    // from the hub; IDLE means no capture process runs at all. While watched we
+    // capture at most every 200 ms (≤5 fps) and send one `screen_frame`.
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut screen_poll = tokio::time::interval(Duration::from_millis(200));
+    screen_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut screen_errors: u64 = 0;
+
     loop {
         tokio::select! {
+            _ = screen_poll.tick() => {
+                if !watching.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                if !screen_on {
+                    continue;
+                }
+                let res = tokio::task::spawn_blocking(|| crate::screen::shared().capture())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("capture task: {e}")));
+                match res {
+                    Ok((jpeg, w, h)) => {
+                        use base64::Engine as _;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                        if b64.len() > 300 * 1024 {
+                            screen_errors += 1;
+                            if screen_errors == 1 || screen_errors % 100 == 0 {
+                                eprintln!(
+                                    "[client] screen frame too large ({} b64 chars > 307200) — skipped",
+                                    b64.len()
+                                );
+                            }
+                            continue;
+                        }
+                        screen_errors = 0;
+                        send_json(
+                            &tx,
+                            &json!({
+                                "type": "screen_frame", "jpeg": b64, "w": w, "h": h, "ts": now_ms()
+                            }),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        screen_errors += 1;
+                        if screen_errors == 1 || screen_errors % 100 == 0 {
+                            eprintln!("[client] screen capture failed: {e}");
+                        }
+                    }
+                }
+            }
             _ = clip_poll.tick() => {
                 // No backend / empty clipboard → silently skip.
                 let Some(text) = crate::clip::read().await else { continue; };
@@ -554,6 +629,17 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
                         let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
                         let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("?");
                         eprintln!("[client] share_evt: {op} {share}/{path} (from {from})");
+                    }
+                    Some("screen_watch") => {
+                        // v1.10 (Task 3.3): the hub asks us to start/stop
+                        // capturing (on:true while a phone is subscribed, false
+                        // when the last subscriber left). Idle = no capture.
+                        let on = v.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+                        watching.store(on, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!(
+                            "[client] screen_watch on={on}{}",
+                            if screen_on { "" } else { " (no capture backend — ignored)" }
+                        );
                     }
                     Some("input_evt") => {
                         // v1.9 (Task 3.2): a fleet device sent us a pointer/key
@@ -730,6 +816,8 @@ pub async fn serve(cfg: Config, cache: Cache, st: Arc<DaemonState>) {
     );
     // Task 1.8: which desktop clipboard backend is active right now.
     eprintln!("[client] clip backend: {}", crate::clip::describe());
+    // Task 3.3: which screen capture backend is active right now.
+    eprintln!("[client] screen backend: {}", crate::screen::describe());
 
     let mut backoff = BACKOFF_MIN; // exponential 1→60 s; reset after a real session
     loop {

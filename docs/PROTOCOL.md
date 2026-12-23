@@ -298,3 +298,51 @@ daemon logs and continues).
   for online devices advertising `input`.
 - No REST endpoint — the relay is WS-only and stateless apart from the
   short-lived pending-ack map.
+
+## v1.10 (additive — Task 3.3: screen streaming)
+
+Fully backward compatible: old clients ignore the unknown `screen_sub` /
+`screen_unsub` / `screen_watch` / `screen_frame` frame types (Android `when`
+has no else, the Rust daemon logs and continues). Nothing is persisted — a
+screen frame lives in memory for the length of one relay.
+
+- device → hub: `screen_sub { type, target }` — THIS device (the phone) asks to
+  receive `target`'s screen frames. The hub checks the same `cmd_acl`
+  source→target denial matrix as `cmd_up`/`input`; an explicit `allowed=0` row
+  → `error { code: 'screen_denied' }` and nothing is relayed. An offline target
+  → `error { code: 'screen_target_offline' }`. A missing `target` →
+  `error { code: 'bad_screen' }`. Otherwise the socket is added as a
+  subscriber of `target`; when it is the FIRST subscriber the hub sends the
+  target `screen_watch { on: true }`.
+- device → hub: `screen_unsub { type, target }` — stop receiving frames. When
+  the LAST subscriber of `target` leaves, the hub sends the target
+  `screen_watch { on: false }`. A subscriber socket that CLOSES is dropped the
+  same way (no explicit unsub needed); a device that reconnects keeps its
+  subscriptions (the records move to the new socket).
+- hub → target: `screen_watch { type, on: bool }` — start (`on:true`) or stop
+  (`on:false`) capturing. `on:false` = IDLE: no capture runs at all. A target
+  that reconnects while subscribers exist is re-armed right after the
+  handshake frames (`hello_ok` → `presets` → `actions` → `clip` order is
+  unchanged).
+- target → hub: `screen_frame { type, jpeg, w, h, ts }` — ONE captured frame.
+  `jpeg` is base64 of a JPEG, capped at **300 KB of base64** (307200 chars);
+  `w`/`h` are integers 1..16384 (the JPEG's real dimensions); `ts` is epoch ms.
+  An oversized frame → `error { code: 'screen_frame_too_large' }`; a malformed
+  one → `error { code: 'bad_screen_frame' }`; the socket stays up. Frames sent
+  while nobody is subscribed are dropped silently.
+- hub → subscriber: `screen_frame { type, from, jpeg, w, h, ts }` — `from` is
+  the target device id. **Drop-oldest**: the hub keeps at most ONE pending
+  frame per subscriber (and at most one send in flight), so a slow phone never
+  accumulates a backlog — it skips intermediate frames and always ends on the
+  newest. There is no ack: frames are best-effort and never stored.
+- Capability: a client advertises `"screen"` in its `hello.caps` ONLY when a
+  capture backend is available (Rust: `DISPLAY` + `ffmpeg` x11grab, else
+  `import -window root`, else `WAYLAND_DISPLAY` + `grim`; else no cap). The
+  hub persists `hello.caps` into `devices.capabilities` as before, so the
+  phone's PEERS page shows **View** only for online devices advertising
+  `screen`. Viewing needs `screen`; touch control on the viewer rides the v1.9
+  `input` path and therefore additionally needs the target's `input` cap.
+- Capture cadence (client-side): ≤5 fps (200 ms) while watched, nothing while
+  idle; JPEG ≤1280 px wide at quality ~70. `MIND_SCREEN_BACKEND=auto|x11|wayland|none`
+  overrides detection for tests.
+- No REST endpoint — the relay is WS-only and in-memory (subscriber map).

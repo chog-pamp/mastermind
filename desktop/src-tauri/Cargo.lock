@@ -1799,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "mastermind-client"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "mastermind-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mastermind-client",
  "rustls",

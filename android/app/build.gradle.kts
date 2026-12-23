@@ -14,8 +14,8 @@ android {
         applicationId = "me.kranium.mastermind"
         minSdk = 26
         targetSdk = 34
-        versionCode = 18
-        versionName = "0.15.0"
+        versionCode = 19
+        versionName = "0.16.0"
     }
 
     signingConfigs {

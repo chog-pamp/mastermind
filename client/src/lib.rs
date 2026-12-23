@@ -19,6 +19,7 @@ pub mod config;
 pub mod daemon;
 pub mod enroll;
 pub mod input;
+pub mod screen;
 pub mod shares;
 
 pub use config::Config;

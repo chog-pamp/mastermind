@@ -55,6 +55,8 @@ struct Snapshot {
     clip_backend: String,
     input_backend: String,
     input_ready: bool,
+    screen_backend: String,
+    screen_ready: bool,
     config_path: String,
 }
 
@@ -70,6 +72,8 @@ fn snapshot(state: State<'_, App>) -> Snapshot {
             clip_backend: mastermind_client::clip::describe(),
             input_backend: mastermind_client::input::describe(),
             input_ready: mastermind_client::input::available(),
+            screen_backend: mastermind_client::screen::describe(),
+            screen_ready: mastermind_client::screen::available(),
             config_path: enroll::default_config_path().display().to_string(),
         },
         None => Snapshot {
@@ -81,6 +85,8 @@ fn snapshot(state: State<'_, App>) -> Snapshot {
             clip_backend: mastermind_client::clip::describe(),
             input_backend: mastermind_client::input::describe(),
             input_ready: mastermind_client::input::available(),
+            screen_backend: mastermind_client::screen::describe(),
+            screen_ready: mastermind_client::screen::available(),
             config_path: enroll::default_config_path().display().to_string(),
         },
     }

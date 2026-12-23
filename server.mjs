@@ -337,6 +337,55 @@ const pending  = new Map(); // cmdId -> { device, timer, settle(ok, result) }
 // id -> { from, target, timer } — the ack is routed back to `from`.
 const pendingInput = new Map();
 
+// v1.10 (Task 3.3): screen streaming relay. targetDeviceId -> Map<subscriberId,
+// { ws, latest, sending }>. Frames are NOT queued: each subscriber holds at
+// most ONE pending frame (drop-oldest) and at most one send in flight, so a
+// slow phone can never build a backlog — it just skips intermediate frames.
+const SCREEN_MAX_B64 = 300 * 1024; // ~300 KB base64 JPEG per screen_frame
+const screenSubs = new Map();
+
+// Hand one frame to a subscriber. Drop-oldest: while a send is in flight the
+// newest frame replaces whatever was pending (the pending slot is only ever
+// one frame deep).
+function screenPush(sub, frameStr) {
+  sub.latest = frameStr;
+  if (sub.sending) return;
+  sub.sending = true;
+  (async () => {
+    while (sub.latest !== null && sub.ws.readyState === WebSocket.OPEN) {
+      const s = sub.latest;
+      sub.latest = null;
+      // The ws callback fires once the frame has been handed to the socket —
+      // a paused/slow reader keeps it pending, which is exactly the backpressure
+      // signal we want (newer frames then overwrite sub.latest).
+      await new Promise(res => { try { sub.ws.send(s, () => res()); } catch { res(); } });
+    }
+    sub.sending = false;
+  })();
+}
+
+// Drop one subscriber from `target`. Returns true when it was the LAST
+// subscriber (the target's screen_watch is turned off).
+function screenUnsub(target, deviceId) {
+  const m = screenSubs.get(target);
+  if (!m) return false;
+  if (!m.delete(deviceId)) return false;
+  if (m.size > 0) return false;
+  screenSubs.delete(target);
+  const tws = sockets.get(target);
+  if (tws) sendFrame(tws, { type: 'screen_watch', on: false });
+  return true;
+}
+
+// Forget a subscriber record everywhere (socket closed / superseded).
+function screenForgetSocket(deviceId, ws) {
+  for (const target of [...screenSubs.keys()]) {
+    const m = screenSubs.get(target);
+    const sub = m?.get(deviceId);
+    if (sub && sub.ws === ws) screenUnsub(target, deviceId);
+  }
+}
+
 // v1.9 input kinds: validate the per-kind payload, return error string or null.
 function inputPayloadError(msg) {
   const kind = msg.kind;
@@ -569,6 +618,14 @@ function onConnection(ws, cnDevice) {
         closeWith(old, 4409, 'superseded by newer connection');
       }
       sockets.set(deviceId, ws);
+      // v1.10: a (re)connecting device keeps any screen subscriptions it had
+      // as a SUBSCRIBER (the record now points at the fresh socket), and if
+      // somebody is already watching IT as a TARGET the watch is re-armed
+      // below (after the handshake frames).
+      for (const m of screenSubs.values()) {
+        const sub = m.get(deviceId);
+        if (sub && sub.ws !== ws) { sub.ws = ws; sub.latest = null; }
+      }
       devState.set(deviceId, { lastSeen: Date.now(), battery: null, charging: null, screen: null });
       db.prepare('UPDATE devices SET online = 1, last_seen = ? WHERE id = ?').run(nowIso(), deviceId);
       app.log.info({ device: deviceId }, 'device registered');
@@ -604,10 +661,14 @@ function onConnection(ws, cnDevice) {
         'SELECT id, from_device, text FROM clip_history ORDER BY created_at DESC, rowid DESC LIMIT 1'
       ).get();
       if (latestClip) {
-        return sendFrame(ws, {
+        sendFrame(ws, {
           type: 'clip', id: latestClip.id, from: latestClip.from_device, text: latestClip.text,
         });
       }
+      // v1.10 (Task 3.3): a subscriber may still be watching this device from
+      // before it (re)connected — re-arm the capture. Post-handshake push, so
+      // the hello_ok → presets → actions → clip order is untouched.
+      if (screenSubs.has(deviceId)) sendFrame(ws, { type: 'screen_watch', on: true });
       return;
     }
 
@@ -828,6 +889,66 @@ function onConnection(ws, cnDevice) {
         }
         return;
       }
+      case 'screen_sub': {
+        // v1.10 (Task 3.3, additive, device → hub): subscribe THIS socket to
+        // the target device's screen frames. { type, target }.
+        // Same cmd_acl source→target denial matrix as cmd_up/input. The target
+        // gets `screen_watch {on:true}` when the FIRST subscriber arrives.
+        const target = typeof msg.target === 'string' ? msg.target : '';
+        if (!target) return sendError(ws, 'bad_screen', 'screen_sub requires target:string');
+        if (db.prepare('SELECT 1 FROM cmd_acl WHERE source_device = ? AND target_device = ? AND allowed = 0')
+              .get(deviceId, target)) {
+          app.log.warn({ from: deviceId, to: target }, 'screen_sub denied (cmd_acl)');
+          return sendError(ws, 'screen_denied', `target ${target} denied for ${deviceId} (cmd_acl)`);
+        }
+        const tws = sockets.get(target);
+        if (!tws || tws.readyState !== WebSocket.OPEN) {
+          return sendError(ws, 'screen_target_offline', `target ${target} offline`);
+        }
+        let subs = screenSubs.get(target);
+        if (!subs) { subs = new Map(); screenSubs.set(target, subs); }
+        if (!subs.has(deviceId)) {
+          subs.set(deviceId, { ws, latest: null, sending: false });
+          if (subs.size === 1) sendFrame(tws, { type: 'screen_watch', on: true });
+          app.log.info({ from: deviceId, to: target, subscribers: subs.size }, 'screen_sub');
+        }
+        return;
+      }
+      case 'screen_unsub': {
+        // v1.10: stop receiving the target's frames. The LAST subscriber
+        // leaving sends `screen_watch {on:false}` to the target (idle: no
+        // capture at all).
+        const target = typeof msg.target === 'string' ? msg.target : '';
+        if (!target) return sendError(ws, 'bad_screen', 'screen_unsub requires target:string');
+        if (screenUnsub(target, deviceId)) {
+          app.log.info({ from: deviceId, to: target }, 'screen_unsub — last subscriber left, watch off');
+        }
+        return;
+      }
+      case 'screen_frame': {
+        // v1.10 (Task 3.3, additive, target → hub → subscribers): ONE captured
+        // JPEG frame. { jpeg: base64, w, h, ts }. Never stored — relayed to the
+        // current subscribers with drop-oldest (newest frame only). Validation
+        // failures get an error frame and the socket stays up.
+        const jpeg = msg.jpeg;
+        if (typeof jpeg !== 'string' || jpeg.length === 0) {
+          return sendError(ws, 'bad_screen_frame', 'screen_frame requires jpeg:base64 string');
+        }
+        if (jpeg.length > SCREEN_MAX_B64) {
+          return sendError(ws, 'screen_frame_too_large',
+            `screen_frame jpeg ${jpeg.length} chars > cap ${SCREEN_MAX_B64}`);
+        }
+        const w = msg.w, h = msg.h;
+        if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || w > 16384 || h > 16384) {
+          return sendError(ws, 'bad_screen_frame', 'screen_frame requires w:int, h:int (1..16384)');
+        }
+        const subs = screenSubs.get(deviceId);
+        if (!subs || subs.size === 0) return; // nobody watching — drop silently
+        const ts = Number.isInteger(msg.ts) && msg.ts > 0 ? msg.ts : Date.now();
+        const frame = JSON.stringify({ type: 'screen_frame', from: deviceId, jpeg, w, h, ts });
+        for (const sub of subs.values()) screenPush(sub, frame);
+        return;
+      }
       case 'hb_ok': // reserved: server → client heartbeat ack, ignore from clients
         return;
       default:
@@ -837,10 +958,28 @@ function onConnection(ws, cnDevice) {
 
   ws.on('close', () => {
     clearTimeout(helloTimer);
+    // v1.10: a closed socket is dropped as a screen SUBSCRIBER everywhere
+    // (even when it was superseded — the new socket already took over its
+    // record, so screenForgetSocket leaves it alone in that case).
+    if (deviceId !== null) screenForgetSocket(deviceId, ws);
     if (deviceId !== null && sockets.get(deviceId) === ws) {
       sockets.delete(deviceId);
       failPendingFor(deviceId);
       failPendingInputFor(deviceId);
+      // v1.10: as a TARGET, this socket can no longer stream. Subscribers are
+      // told (error frame) but KEPT: if the device reconnects, the hello path
+      // re-arms `screen_watch {on:true}` for them. A subscriber that leaves
+      // explicitly (screen_unsub / socket close) is removed as usual.
+      const screenSubsForDevice = screenSubs.get(deviceId);
+      if (screenSubsForDevice) {
+        for (const sub of screenSubsForDevice.values()) {
+          sub.latest = null;
+          if (sub.ws.readyState === WebSocket.OPEN) {
+            sendFrame(sub.ws, { type: 'error', code: 'screen_target_offline',
+              message: `target ${deviceId} offline` });
+          }
+        }
+      }
       app.log.info({ device: deviceId }, 'device socket closed');
       // NOTE: `online` flag is intentionally NOT cleared here — liveness is
       // hb-based (docs/PROTOCOL.md). The 90 s sweeper owns the offline transition.

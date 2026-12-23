@@ -40,6 +40,8 @@ async function refreshSnapshot() {
   $("clip-backend").textContent = s.clipBackend;
   $("conn-input").textContent = "Remote input: " + (s.inputReady ? "ready" : "unavailable") +
     (s.inputBackend ? " — " + s.inputBackend : "");
+  $("conn-screen").textContent = "Screen streaming: " + (s.screenReady ? "ready" : "unavailable") +
+    (s.screenBackend ? " — " + s.screenBackend : "");
   if (!s.enrolled) {
     setStatus("not enrolled");
     $("conn-device").textContent = "";

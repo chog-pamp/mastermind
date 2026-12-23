@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,6 +76,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -88,7 +90,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
@@ -415,6 +419,8 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var upResult by remember { mutableStateOf(MastermindService.lastUpResult) }
     // Task 3.2 (v1.9): the PEERS Control screen target (null = PEERS list).
     var controlTarget by rememberSaveable { mutableStateOf<String?>(null) }
+    // Task 3.3 (v1.10): the PEERS View screen target (fullscreen viewer).
+    var screenTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var fleetClip by remember { mutableStateOf(MastermindService.latestClip) }
 
     // Task 2.2 — Clipboard auto-sync: the toggle lives in ConfigStore; the
@@ -770,7 +776,19 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                     )
                     NavTab.PEERS -> {
                         val ct = controlTarget
-                        if (ct != null) {
+                        val st = screenTarget
+                        if (st != null) {
+                            val row = fleet.firstOrNull { it.optString("id") == st }
+                            ScreenViewerPage(
+                                target = st,
+                                online = row != null && row.optInt("online") == 1,
+                                hasInput = row != null && deviceHasCap(row, "input"),
+                                send = { fields ->
+                                    MastermindService.instance?.sendInput(st, fields) == true
+                                },
+                                onBack = { screenTarget = null }
+                            )
+                        } else if (ct != null) {
                             val row = fleet.firstOrNull { it.optString("id") == ct }
                             ControlPage(
                                 target = ct,
@@ -789,7 +807,8 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                                 wgMsg = wgMsg,
                                 onRefreshWg = { refreshWgPeers() },
                                 onConfirmRemove = { p -> wgConfirm = p },
-                                onControl = { id -> controlTarget = id }
+                                onControl = { id -> controlTarget = id },
+                                onView = { id -> screenTarget = id }
                             )
                         }
                     }
@@ -1762,6 +1781,7 @@ private fun PeersPage(
     onRefreshWg: () -> Unit,
     onConfirmRemove: (Wg.Peer) -> Unit,
     onControl: (String) -> Unit,
+    onView: (String) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1836,6 +1856,15 @@ private fun PeersPage(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            // Task 3.3 (v1.10): devices advertising `screen`
+                            // offer a live view (viewing works even without an
+                            // input backend — touch control then stays off).
+                            if (online && deviceHasCap(d, "screen")) {
+                                TextButton(
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = { onView(d.optString("id")) }
+                                ) { Text("View") }
+                            }
                             // Task 3.2 (v1.9): only devices advertising `input`
                             // offer remote control; must be online.
                             if (online && deviceHasCap(d, "input")) {
@@ -2202,6 +2231,156 @@ private fun ControlPage(
             }
         }
     }
+}
+
+// --- Task 3.3 (v1.10): fullscreen screen viewer (view + touch control) ---------
+// Subscribes on open (screen_sub) and renders the newest screen_frame in a
+// fullscreen, black, aspect-fitted surface; leaving sends screen_unsub and the
+// hub turns the target's capture off (when the last subscriber leaves).
+// Touch is translated into the SAME relative input frames as the Control
+// screen (drag = move, tap = left click, two-finger vertical drag = scroll)
+// through sendInput — only when the target advertises `input`; without it the
+// viewer is view-only.
+@Composable
+private fun ScreenViewerPage(
+    target: String,
+    online: Boolean,
+    hasInput: Boolean,
+    send: (JSONObject) -> Unit,
+    onBack: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    val buzz = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
+    var frame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var lastSeq by remember { mutableStateOf(-1L) }
+    var status by remember { mutableStateOf("waiting for frames…") }
+    val control = online && hasInput
+
+    // Subscribe while this page is composed; leaving (button, system Back or
+    // tab switch) unsubscribes.
+    DisposableEffect(target) {
+        MastermindService.instance?.sendScreenSub(target)
+        onDispose { MastermindService.instance?.sendScreenUnsub(target) }
+    }
+    // System Back exits the viewer (and the DisposableEffect sends screen_unsub).
+    BackHandler(enabled = true) { onBack() }
+
+    // Poll the service's newest frame; decode JPEG off the main thread.
+    LaunchedEffect(target) {
+        while (true) {
+            val f = MastermindService.lastScreenFrame
+            if (f != null && f.seq != lastSeq && f.from == target) {
+                lastSeq = f.seq
+                val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    decodeJpeg(f.jpeg)
+                }
+                if (bmp != null) {
+                    frame = bmp
+                    status = "${f.w}×${f.h}"
+                } else {
+                    status = "undecodable frame"
+                }
+            }
+            delay(80)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .pointerInput(target, control) {
+                if (!control) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downAt = android.os.SystemClock.uptimeMillis()
+                    var lastCentroid = down.position
+                    var moved = 0f
+                    var maxPointers = 1
+                    var twoFinger = false
+                    var scrollAcc = 0f
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+                        if (pressed.size > maxPointers) maxPointers = pressed.size
+                        var sum = Offset.Zero
+                        for (p in pressed) sum += p.position
+                        val centroid = sum / pressed.size.toFloat()
+                        val d = centroid - lastCentroid
+                        lastCentroid = centroid
+                        moved += abs(d.x) + abs(d.y)
+                        if (maxPointers >= 2) {
+                            twoFinger = true
+                            scrollAcc += d.y
+                            val step = 28f
+                            while (abs(scrollAcc) >= step) {
+                                val dir = if (scrollAcc > 0) 1 else -1
+                                send(JSONObject().put("kind", "scroll").put("dy", dir))
+                                scrollAcc -= dir * step
+                            }
+                        } else if (!twoFinger) {
+                            val dx = d.x.roundToInt()
+                            val dy = d.y.roundToInt()
+                            if (dx != 0 || dy != 0) {
+                                send(JSONObject().put("kind", "move").put("dx", dx).put("dy", dy))
+                            }
+                        }
+                        pressed.forEach { it.consume() }
+                    }
+                    val dur = android.os.SystemClock.uptimeMillis() - downAt
+                    if (moved < 24f && dur < 400) {
+                        send(JSONObject().put("kind", "click").put("button", 1))
+                        buzz()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = frame
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = "screen of $target",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit,
+                alignment = Alignment.Center
+            )
+        } else {
+            Text(
+                if (online) "Waiting for the first frame…" else "Target offline",
+                color = Color(0xFFB0B0B0),
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+        // Overlay: Back + live status (frame size / input state).
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .fillMaxWidth()
+                .padding(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(
+                modifier = Modifier.heightIn(min = 48.dp),
+                onClick = onBack
+            ) { Text("← Back") }
+            Text(
+                "$target · $status" + (if (control) "" else " · view only"),
+                color = Color(0xFFD0D0D0),
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+    }
+}
+
+// base64 JPEG → ImageBitmap (null on bad data — the viewer just keeps waiting).
+private fun decodeJpeg(b64: String): ImageBitmap? = try {
+    val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+} catch (_: Exception) {
+    null
 }
 
 // --- FILES: hub-hosted folders drive ---------------------------------------------

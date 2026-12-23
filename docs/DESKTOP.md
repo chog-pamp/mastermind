@@ -83,3 +83,27 @@ sudo usermod -aG input "$USER"
 
 Test override (used by the rig test): `MIND_INPUT_BACKEND=uinput|xtest|none`.
 On X11 without uinput, `sudo apt install xdotool` is enough (no udev rule).
+
+## Screen streaming (v0.2.1, protocol v1.10)
+
+The desktop client captures its own screen while a phone is watching it and
+relays JPEG frames through the hub. Capture backends, detected at startup:
+
+1. X11 — `DISPLAY` set and `ffmpeg` present → `ffmpeg -f x11grab` (geometry
+   from `xdpyinfo`, omitted when unknown); if `ffmpeg` is missing, ImageMagick
+   `import -window root` is used instead.
+2. wlroots Wayland — `WAYLAND_DISPLAY` set and `grim` installed → `grim -t jpeg -`.
+3. else no backend → the client does NOT advertise the `screen` capability, the
+   Connection card shows "Screen streaming: unavailable — …" and `screen_watch`
+   from the hub is ignored.
+
+While watched: ≤5 fps, JPEG ≤1280 px wide at quality ~70. Idle (nobody
+subscribed): no capture process runs at all. The Connection card shows
+"Screen streaming: ready — X11 (ffmpeg x11grab)" / "… — Wayland (grim)".
+
+Test override: `MIND_SCREEN_BACKEND=auto|x11|wayland|none`.
+On X11 the only dependency is `ffmpeg` (already present on the rig);
+`xdpyinfo` (x11-utils) is optional. On wlroots install `grim`.
+
+Nothing needs to be installed or granted beyond that — there is no portal
+prompt, because the client reads the display directly as your user.

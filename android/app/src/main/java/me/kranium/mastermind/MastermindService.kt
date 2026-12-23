@@ -134,6 +134,11 @@ class MastermindService : Service() {
         @Volatile var lastUpResult: String? = null
         // v1.9 (Task 3.2): result of the most recent input_ack relayed to us.
         @Volatile var lastInputAck: JSONObject? = null
+        // v1.10 (Task 3.3): the newest screen_frame for the device we are
+        // watching (null until the first frame arrives). `seq` bumps on every
+        // frame so the viewer can skip frames it already decoded.
+        @Volatile var lastScreenFrame: ScreenFrame? = null
+        @Volatile var screenFrameSeq: Long = 0
         @Volatile var instance: MastermindService? = null
 
         // v1.2 global clipboard: latest fleet clip (fan-out or catch-up) and
@@ -167,6 +172,11 @@ class MastermindService : Service() {
 
     // Immutable snapshot of the most recent fleet clipboard entry.
     data class FleetClip(val id: String, val from: String, val text: String)
+
+    // v1.10 (Task 3.3): one captured screen frame as relayed by the hub.
+    data class ScreenFrame(
+        val from: String, val jpeg: String, val w: Int, val h: Int, val ts: Long, val seq: Long
+    )
 
     private lateinit var cache: CacheDb
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -387,6 +397,23 @@ class MastermindService : Service() {
                         // rejected) one of our input frames.
                         lastInputAck = frame
                     }
+                    "screen_frame" -> {
+                        // v1.10 (Task 3.3): a JPEG frame from the device we are
+                        // watching. Kept in memory only — the viewer decodes it
+                        // on its own thread; never logged (it is a whole screen).
+                        val jpeg = frame.optString("jpeg")
+                        if (jpeg.isNotEmpty()) {
+                            screenFrameSeq += 1
+                            lastScreenFrame = ScreenFrame(
+                                from = frame.optString("from"),
+                                jpeg = jpeg,
+                                w = frame.optInt("w"),
+                                h = frame.optInt("h"),
+                                ts = frame.optLong("ts"),
+                                seq = screenFrameSeq,
+                            )
+                        }
+                    }
                     // hello_ok (late duplicate), hb_ok (reserved), error → ignore
                     "notify_evt" -> {
                         // v1.8 (Task 3.1): another device mirrored one of its
@@ -507,6 +534,32 @@ class MastermindService : Service() {
                 frame.put(k, fields.get(k))
             }
             ws.send(frame.toString())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // v1.10 (Task 3.3): subscribe to / unsubscribe from a target device's
+    // screen frames. The hub checks cmd_acl, adds this socket as a subscriber
+    // and sends the target `screen_watch {on:true}`; the LAST subscriber
+    // leaving (screen_unsub or socket close) turns the capture off. Frames
+    // arrive as `screen_frame` (see lastScreenFrame) — they never touch the
+    // actions/notify paths.
+    fun sendScreenSub(target: String): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            ws.send(JSONObject().put("type", "screen_sub").put("target", target).toString())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun sendScreenUnsub(target: String): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            ws.send(JSONObject().put("type", "screen_unsub").put("target", target).toString())
             true
         } catch (_: Exception) {
             false

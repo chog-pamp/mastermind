@@ -37,6 +37,12 @@ pub struct Config {
     /// Optional mTLS for the REST /devices refresh too (reuses the same cert).
     #[serde(default = "default_true")]
     pub tls_for_rest: bool,
+    /// Task 3.3 (test/dev only): secret for a DIRECT loopback hub connection —
+    /// sent as the `x-mind-proxy` header (in production Caddy injects that
+    /// header itself after mTLS, so this stays unset there). The env var
+    /// MIND_PROXY_SECRET is honored when the field is absent.
+    #[serde(default)]
+    pub proxy_secret: Option<String>,
     /// Shell used for the `shell` action.
     #[serde(default = "default_shell")]
     pub shell: String,
