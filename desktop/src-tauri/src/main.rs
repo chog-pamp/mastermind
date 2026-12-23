@@ -105,6 +105,13 @@ async fn send_cmd(state: State<'_, App>, target: String, preset: String) -> Resu
     state.st.send_cmd_up(&target, &preset).await
 }
 
+// v0.17.0 (Task 3.4): media transport (play|pause|next|prev) for the device
+// whose now-playing state the media card is showing.
+#[tauri::command]
+async fn media_cmd(state: State<'_, App>, target: String, action: String) -> Result<String, String> {
+    state.st.send_media_cmd(&target, &action).await
+}
+
 // Files: shares index → {"shares":[...]}
 #[tauri::command]
 async fn shares_list(state: State<'_, App>) -> Result<Value, String> {
@@ -229,6 +236,7 @@ fn main() {
             snapshot,
             devices,
             send_cmd,
+            media_cmd,
             shares_list,
             share_files,
             share_download,

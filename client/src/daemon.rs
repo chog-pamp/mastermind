@@ -149,6 +149,13 @@ pub enum Event {
     Notify { from: String, app: String, title: String, text: String, ts: u64 },
     // v1.9 (Task 3.2): another device sent remote input; we injected it.
     Input { from: String, kind: String },
+    // v0.17.0 (Task 3.4): another device pushed an image clip (preview only —
+    // the desktop does not write inbound images to the system clipboard yet).
+    ClipImage { from: String, mime: String, b64: String },
+    // v0.17.0: another device's now-playing state (media_state fan-out).
+    Media { from: String, app: String, title: String, artist: String, playing: bool, ts: u64 },
+    // v0.17.0: result of a media_cmd this desktop sent.
+    MediaAck { id: String, ok: bool, error: Option<String> },
 }
 
 // State shared between the daemon loop and the embedder (Tauri):
@@ -205,6 +212,26 @@ impl DaemonState {
         send_json(
             &tx,
             &json!({ "type": "cmd_up", "id": id, "target": target, "preset": preset }),
+        )
+        .await;
+        Ok(id)
+    }
+
+    /// v0.17.0 (Task 3.4): send a transport command (play|pause|next|prev) to
+    /// the device whose now-playing state the UI is showing. The hub checks
+    /// cmd_acl and relays it; the target fires its media notification's
+    /// PendingIntent and answers media_ack (emitted as Event::MediaAck).
+    pub async fn send_media_cmd(&self, target: &str, action: &str) -> Result<String, String> {
+        let tx = self
+            .active_tx
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "not connected".to_string())?;
+        let id = new_frame_id();
+        send_json(
+            &tx,
+            &json!({ "type": "media_cmd", "id": id, "target": target, "action": action }),
         )
         .await;
         Ok(id)
@@ -597,6 +624,27 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
                         // reconnecting rig never re-pushes what it caught up.
                         let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("?").to_string();
                         let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let image_mime = v.get("image_mime").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let image_b64 = v.get("image_b64").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if !image_b64.is_empty() {
+                            // v0.17.0 (Task 3.4): an image clip. v1 desktop shows
+                            // it in the Clipboard panel only — no system
+                            // clipboard write (and no image push) yet.
+                            eprintln!(
+                                "[client] image clip received from {from} ({} b64 chars, {image_mime})",
+                                image_b64.len()
+                            );
+                            st.emit(Event::ClipImage {
+                                from: from.clone(),
+                                mime: image_mime.clone(),
+                                b64: image_b64.clone(),
+                            });
+                            st.emit(Event::Clip {
+                                dir: "received".into(),
+                                detail: format!("image ({image_mime}) from {from}"),
+                            });
+                            continue;
+                        }
                         eprintln!("[client] clip received from {from} ({} chars)", text.len());
                         if !text.is_empty() {
                             last_clip_hash = crate::clip::clip_hash(&text);
@@ -670,6 +718,29 @@ pub async fn run_session(cfg: &Config, cache: &Arc<Cache>, st: &Arc<DaemonState>
                         });
                         eprintln!("[client] input_evt {kind} from {from}");
                         st.emit(Event::Input { from, kind });
+                    }
+                    Some("media_state") => {
+                        // v0.17.0 (Task 3.4): another device's now-playing
+                        // state (fan-out or reconnect catch-up). Forward to the
+                        // UI media card.
+                        let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("?").to_string();
+                        let app = v.get("app").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let artist = v.get("artist").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let playing = v.get("playing").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
+                        eprintln!(
+                            "[client] media_state from {from}: {app} — {title} ({artist}) playing={playing}"
+                        );
+                        st.emit(Event::Media { from, app, title, artist, playing, ts });
+                    }
+                    Some("media_ack") => {
+                        // v0.17.0: result of a media_cmd this desktop sent.
+                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let error = v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        eprintln!("[client] media_ack {id}: ok={ok}{}", error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default());
+                        st.emit(Event::MediaAck { id, ok, error });
                     }
                     Some("notify_evt") => {
                         // v1.8 (Task 3.1): a fleet device mirrored one of its

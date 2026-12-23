@@ -346,3 +346,85 @@ screen frame lives in memory for the length of one relay.
   idle; JPEG ≤1280 px wide at quality ~70. `MIND_SCREEN_BACKEND=auto|x11|wayland|none`
   overrides detection for tests.
 - No REST endpoint — the relay is WS-only and in-memory (subscriber map).
+
+## v1.11 (additive — Task 3.4: image clipboard + media controls)
+
+Fully backward compatible: old clients ignore the unknown `media_state` /
+`media_cmd` / `media_cmd_evt` / `media_ack` frame types (Android `when` has
+no else, the Rust daemon logs and continues). The frame order HARD RULE is
+unchanged: `hello_ok` → `presets` → `actions` → `clip`.
+
+### Image clipboard
+
+- device → hub: `clip { type, id?, text?, image_b64?, image_mime? }` — a clip
+  may carry `image_b64` (base64 PNG or JPEG) INSTEAD OF or ALONGSIDE `text`.
+  - `text`: 0..65536 chars; may be absent/empty for a pure image clip.
+  - `image_b64`: base64 of a PNG or JPEG; **2 MB decoded cap** (2,796,219
+    base64 chars). The hub derives the mime from the MAGIC BYTES (PNG
+    `89 50 4E 47`, JPEG `FF D8 FF`) — a client-supplied `image_mime` is
+    ignored. Anything else → `error { code: 'bad_clip_image' }`.
+  - Oversized → `error { code: 'clip_image_too_large' }`; neither text nor
+    image → `error { code: 'bad_clip' }`. The socket stays up.
+  - Stored in `clip_history` (`image_mime`, `image_b64`; migration 012). The
+    prune/pin semantics are unchanged: pinned rows are immune, the 50 newest
+    UNPINNED rows are kept (text and image clips share the same window).
+- hub → device (fan-out AND reconnect catch-up): `clip { id, from, text,
+  image_mime?, image_b64? }` — the image fields are present only for image
+  clips. The sender never receives its own clip back. Catch-up still rides
+  right after `actions`.
+- REST (device-auth, any device — fleet data, no can_enroll gate):
+  - `GET /clips` → `{ clips: [{ id, from_device, text, image_mime, image_b64,
+    pinned, created_at }] }` — `image_mime` / `image_b64` are `null` for text
+    clips. `POST /clips/:id/pin|unpin` and `DELETE /clips/:id` work on image
+    clips unchanged.
+- Android (v0.17.0): ClipboardMonitor detects an `image/*` primary clip,
+  reads the bytes, base64s them (recompressing to JPEG ≤1600 px when over
+  ~1.9 MB), and pushes `clip { image_b64 }`. Inbound image clips are written
+  to the system clipboard as a FileProvider content URI. The CLIPBOARD page
+  and history sheet render sampled thumbnails; **Copy image** puts the image
+  on the system clipboard. The echo-loop guard hashes the base64 string for
+  image clips (same `lastClipHash` / `lastSentHash` rule as text).
+- Desktop (v0.2.2): inbound image clips are shown in the Clipboard panel
+  (base64 decoded to an `<img>`). No desktop image push and no desktop system
+  clipboard write in this version.
+
+### Media controls
+
+- device → hub: `media_state { type, app, title, artist, playing, ts }` —
+  the device's current now-playing state. `app` 1..64 chars, `title` /
+  `artist` ≤256, `playing` bool, `ts` epoch ms (missing/invalid `ts` → now).
+  Bad payloads → `error { code: 'bad_media_state' }`.
+- hub: keeps the LATEST state per device in memory only (a snapshot is
+  worthless after a restart; a device that disconnects has its snapshot
+  dropped) and fans it out to every OTHER online device:
+  `media_state { from, app, title, artist, playing, ts }`. The sender never
+  gets its own state back. On `hello`, after the `clip` catch-up, the latest
+  states of the other connected devices are replayed (post-handshake, frame
+  order untouched).
+- REST (device-auth, any device): `GET /media` → `{ media: [{ from_device,
+  app, title, artist, playing, ts, online }] }` — one entry per device that
+  currently reports a state.
+- device → hub: `media_cmd { type, id?, target, action }` — transport control
+  for `target`'s media. `action` ∈ `play` | `pause` | `next` | `prev`;
+  anything else → `error { code: 'bad_media_cmd' }`. The same `cmd_acl`
+  source→target denial matrix as `cmd_up`/`input`: an explicit `allowed=0`
+  row → `error { code: 'media_denied' }`, nothing relayed.
+- hub → target: `media_cmd_evt { id, from, action }`. An offline target
+  answers the SENDER directly with `media_ack { id, ok: false, error:
+  'target <id> offline' }`.
+- target → hub: `media_ack { id, ok, error? }` → routed to the ORIGINATING
+  sender as `media_ack { id, ok, error? }` (pending relays expire after 10 s
+  and are dropped when either socket closes; an ack matching no pending
+  relay → `error { code: 'unknown_media_ack' }`).
+- Android (v0.17.0): NotifListener parses MediaStyle / CATEGORY_TRANSPORT
+  notifications (metadata + PlaybackState via the notification's
+  MediaSession token, falling back to EXTRA_TITLE/EXTRA_TEXT) and keeps the
+  notification's own transport action PendingIntents (Play / Pause / Next /
+  Previous, matched by action title). `media_cmd_evt` fires the matching
+  PendingIntent; the result goes back as `media_ack`. Media notifications are
+  not mirrored as `notify_evt`. When the media notification is removed the
+  phone sends `media_state { playing: false }` and drops the snapshot.
+- Desktop (v0.2.2): the Media card shows each device's now-playing
+  (title/artist/app/playing) with ⏮ ▶/⏸ ⏭ buttons that send `media_cmd` to
+  the device owning that state; the `media_ack` result is shown under the
+  card.

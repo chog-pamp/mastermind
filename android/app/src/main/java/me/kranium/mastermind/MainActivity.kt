@@ -632,6 +632,28 @@ fun ConfigScreen(incomingUri: Uri? = null) {
         Toast.makeText(ctx, "copied ${text.length} chars", Toast.LENGTH_SHORT).show()
     }
 
+    // v0.17.0 (Task 3.4): copy an image clip to the system clipboard as a
+    // content URI (FileProvider over cacheDir/clip-images). Sets lastClipHash
+    // so the ClipboardMonitor's image poll does not push it back.
+    fun copyImage(b64: String, mime: String) {
+        try {
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            val ext = if (mime.contains("jpeg")) "jpg" else "png"
+            val dir = java.io.File(ctx.cacheDir, "clip-images").apply { mkdirs() }
+            val f = java.io.File(dir, "clip-${System.currentTimeMillis()}.$ext")
+            f.writeBytes(bytes)
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                ctx, ctx.packageName + ".fileprovider", f
+            )
+            val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newUri(ctx.contentResolver, "mastermind", uri))
+            MastermindService.lastClipHash = MastermindService.clipHash(b64)
+            Toast.makeText(ctx, "copied image (${bytes.size / 1024} KB)", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "copy image failed: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun refreshTrust() {
         Thread {
             try {
@@ -831,6 +853,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                     NavTab.CLIPBOARD -> ClipboardPage(
                         clip = fleetClip,
                         onCopy = { copyClip(it); buzz() },
+                        onCopyImage = { b64, mime -> copyImage(b64, mime); buzz() },
                         onOpenHistory = {
                             showClipHistory = true
                             clipsMsg = null
@@ -946,6 +969,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                         msg = clipsMsg,
                         onBack = { showClipHistory = false },
                         onCopy = { copyClip(it) },
+                        onCopyImage = { b64, mime -> copyImage(b64, mime) },
                         onPin = { setClipPinned(it, true) },
                         onUnpin = { setClipPinned(it, false) },
                         onDelete = { deleteClip(it) },
@@ -2383,6 +2407,22 @@ private fun decodeJpeg(b64: String): ImageBitmap? = try {
     null
 }
 
+// v0.17.0 (Task 3.4): base64 PNG/JPEG clipboard image → sampled ImageBitmap
+// for previews/thumbnails (never decodes the full 2 MB image at full res).
+private fun decodeClipImage(b64: String, maxPx: Int = 900): ImageBitmap? = try {
+    val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) sample *= 2
+    android.graphics.BitmapFactory.decodeByteArray(
+        bytes, 0, bytes.size,
+        android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    )?.asImageBitmap()
+} catch (_: Exception) {
+    null
+}
+
 // --- FILES: hub-hosted folders drive ---------------------------------------------
 @Composable
 private fun FilesPage(
@@ -2611,6 +2651,7 @@ private fun FilesPage(
 private fun ClipboardPage(
     clip: MastermindService.FleetClip?,
     onCopy: (String) -> Unit,
+    onCopyImage: (String, String) -> Unit,
     onOpenHistory: () -> Unit,
 ) {
     LazyColumn(
@@ -2628,14 +2669,34 @@ private fun ClipboardPage(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Text(
-                            clip.text.take(500),
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 6,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        FilledTonalButton(onClick = { onCopy(clip.text) }) { Text("Copy") }
+                        // v0.17.0 (Task 3.4): image clip preview (sampled decode).
+                        val img = remember(clip.imageB64) {
+                            clip.imageB64?.let { decodeClipImage(it, 900) }
+                        }
+                        if (img != null) {
+                            Image(
+                                bitmap = img,
+                                contentDescription = "clipboard image",
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                                contentScale = ContentScale.Fit
+                            )
+                        }
+                        if (clip.text.isNotEmpty()) {
+                            Text(
+                                clip.text.take(500),
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 6,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (clip.imageB64 != null && clip.imageMime != null) {
+                            FilledTonalButton(onClick = { onCopyImage(clip.imageB64, clip.imageMime) }) {
+                                Text("Copy image")
+                            }
+                        } else {
+                            FilledTonalButton(onClick = { onCopy(clip.text) }) { Text("Copy") }
+                        }
                     } else {
                         EmptyRow("No fleet clipboard yet — copy from any device (auto-sync pushes it).")
                     }
@@ -2663,6 +2724,7 @@ private fun ClipHistoryOverlay(
     msg: String?,
     onBack: () -> Unit,
     onCopy: (String) -> Unit,
+    onCopyImage: (String, String) -> Unit,
     onPin: (Clips.Clip) -> Unit,
     onUnpin: (Clips.Clip) -> Unit,
     onDelete: (Clips.Clip) -> Unit,
@@ -2721,8 +2783,14 @@ private fun ClipHistoryOverlay(
                                     )
                                     TextButton(
                                         modifier = Modifier.heightIn(min = 48.dp),
-                                        onClick = { onCopy(c.text) }
-                                    ) { Text("Copy") }
+                                        onClick = {
+                                            if (c.imageB64 != null && c.imageMime != null) {
+                                                onCopyImage(c.imageB64, c.imageMime)
+                                            } else {
+                                                onCopy(c.text)
+                                            }
+                                        }
+                                    ) { Text(if (c.imageB64 != null) "Copy image" else "Copy") }
                                     if (c.pinned) {
                                         TextButton(
                                             modifier = Modifier.heightIn(min = 48.dp),
@@ -2742,13 +2810,27 @@ private fun ClipHistoryOverlay(
                                         )
                                     ) { Text("Delete") }
                                 }
-                                Text(
-                                    c.text.take(500),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 4,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                                // v0.17.0 (Task 3.4): thumbnail preview for image clips.
+                                val thumb = remember(c.id) {
+                                    c.imageB64?.let { decodeClipImage(it, 320) }
+                                }
+                                if (thumb != null) {
+                                    Image(
+                                        bitmap = thumb,
+                                        contentDescription = "clip image",
+                                        modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp),
+                                        contentScale = ContentScale.Fit
+                                    )
+                                }
+                                if (c.text.isNotEmpty()) {
+                                    Text(
+                                        c.text.take(500),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
                             }
                         }
                     }

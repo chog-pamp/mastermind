@@ -109,6 +109,66 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// v0.17.0 (Task 3.4) — image clips received from the fleet: decode the
+// base64 in the webview (img data URL). Preview only, no clipboard write.
+function clipImageLine(d) {
+  const wrap = $("clip-images");
+  if (!wrap || !d || !d.b64 || !d.mime) return;
+  const el = document.createElement("div");
+  el.className = "clip-image";
+  const img = document.createElement("img");
+  img.src = `data:${d.mime};base64,${d.b64}`;
+  img.alt = `clipboard image from ${d.from || "?"}`;
+  const cap = document.createElement("div");
+  cap.className = "muted tiny";
+  cap.textContent = `image from ${d.from || "?"}`;
+  el.appendChild(img);
+  el.appendChild(cap);
+  wrap.prepend(el);
+  while (wrap.children.length > 3) wrap.lastChild.remove();
+}
+
+// v0.17.0 (Task 3.4) — now-playing per device + transport buttons. The hub
+// fans out media_state and replays the latest states on connect, so no REST
+// call is needed here; buttons send media_cmd to the device that owns the
+// state (the phone's notification PendingIntents do the actual work).
+const mediaStates = new Map();
+function renderMedia() {
+  const wrap = $("media-feed");
+  if (!wrap || !mediaStates.size) return;
+  const empty = $("media-empty");
+  if (empty) empty.remove();
+  wrap.innerHTML = [...mediaStates.values()].map((m) => `
+    <div class="media-row">
+      <div class="media-meta">
+        <div><strong>${escapeHtml(m.title || "(no title)")}</strong> <span class="muted tiny">${escapeHtml(m.artist || "")}</span></div>
+        <div class="muted tiny">${escapeHtml(m.app || "")} · ${escapeHtml(m.from)} · ${m.playing ? "▶ playing" : "⏸ paused"}</div>
+      </div>
+      <div class="media-btns">
+        <button class="btn ghost small" data-media="prev" data-target="${escapeHtml(m.from)}">⏮</button>
+        <button class="btn ghost small" data-media="${m.playing ? "pause" : "play"}" data-target="${escapeHtml(m.from)}">${m.playing ? "⏸" : "▶"}</button>
+        <button class="btn ghost small" data-media="next" data-target="${escapeHtml(m.from)}">⏭</button>
+      </div>
+    </div>`).join("");
+  for (const b of wrap.querySelectorAll("[data-media]")) {
+    b.addEventListener("click", async () => {
+      const target = b.dataset.target;
+      const action = b.dataset.media;
+      setError("media-result", `${action} → ${target}…`);
+      try {
+        await invoke("media_cmd", { target, action });
+      } catch (e) {
+        setError("media-result", `failed: ${String(e)}`);
+      }
+    });
+  }
+}
+function mediaLine(d) {
+  if (!d || !d.from) return;
+  mediaStates.set(d.from, d);
+  renderMedia();
+}
+
 // --- Rig commands ------------------------------------------------------------
 
 function renderPresets(presets) {
@@ -264,7 +324,12 @@ listen("mm", (e) => {
   if (ev.kind === "Status") setStatus(ev.data);
   if (ev.kind === "Presets") renderPresets(ev.data);
   if (ev.kind === "Clip") clipLine(`last: ${ev.data.dir} — ${ev.data.detail}`);
+  if (ev.kind === "ClipImage") clipImageLine(ev.data);
   if (ev.kind === "Notify") notifLine(ev.data);
+  if (ev.kind === "Media") mediaLine(ev.data);
+  if (ev.kind === "MediaAck") {
+    setError("media-result", ev.data.ok ? "ok" : `failed${ev.data.error ? ": " + ev.data.error : ""}`);
+  }
   if (ev.kind === "AckUp") {
     const fired = pendingAck.get(ev.data.id);
     if (fired) {

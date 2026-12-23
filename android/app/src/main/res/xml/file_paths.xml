@@ -3,4 +3,6 @@
      external files dir (setDestinationInExternalFilesDir). -->
 <paths>
     <external-files-path name="updates" path="." />
+    <!-- v0.17.0: image clipboard previews/copies (cacheDir/clip-images). -->
+    <cache-path name="clip-images" path="clip-images/" />
 </paths>

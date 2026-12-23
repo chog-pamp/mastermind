@@ -134,6 +134,8 @@ class MastermindService : Service() {
         @Volatile var lastUpResult: String? = null
         // v1.9 (Task 3.2): result of the most recent input_ack relayed to us.
         @Volatile var lastInputAck: JSONObject? = null
+        // v0.17.0 (Task 3.4): result of the most recent media_ack relayed to us.
+        @Volatile var lastMediaAck: JSONObject? = null
         // v1.10 (Task 3.3): the newest screen_frame for the device we are
         // watching (null until the first frame arrives). `seq` bumps on every
         // frame so the viewer can skip frames it already decoded.
@@ -171,7 +173,15 @@ class MastermindService : Service() {
     }
 
     // Immutable snapshot of the most recent fleet clipboard entry.
-    data class FleetClip(val id: String, val from: String, val text: String)
+    // v0.17.0 (Task 3.4): image clips carry imageMime + imageB64; `text` is
+    // empty for a pure image clip (or the caption when both were pushed).
+    data class FleetClip(
+        val id: String,
+        val from: String,
+        val text: String,
+        val imageMime: String? = null,
+        val imageB64: String? = null,
+    )
 
     // v1.10 (Task 3.3): one captured screen frame as relayed by the hub.
     data class ScreenFrame(
@@ -371,7 +381,23 @@ class MastermindService : Service() {
                         val id = frame.optString("id")
                         val from = frame.optString("from")
                         val text = frame.optString("text")
-                        if (text.isNotEmpty()) {
+                        val imageMime = frame.optString("image_mime").takeIf { it.isNotEmpty() }
+                        val imageB64 = frame.optString("image_b64").takeIf { it.isNotEmpty() }
+                        if (imageB64 != null && imageMime != null) {
+                            // v0.17.0 (Task 3.4): an image clip. Record its
+                            // hash (the b64 string, same convention as the
+                            // ClipboardMonitor image read), keep it for the
+                            // CLIPBOARD page preview, and write it to the
+                            // system clipboard as a content URI.
+                            latestClip = FleetClip(id, from, text, imageMime, imageB64)
+                            lastClipHash = clipHash(imageB64)
+                            writeSystemClipboardImage(imageB64, imageMime)
+                            if (id.isNotEmpty() && id == ownLastClipId) {
+                                ownLastClipId = null
+                            } else {
+                                toast("Image clipboard from $from")
+                            }
+                        } else if (text.isNotEmpty()) {
                             latestClip = FleetClip(id, from, text)
                             lastClipHash = clipHash(text)
                             writeSystemClipboard(text)
@@ -396,6 +422,29 @@ class MastermindService : Service() {
                         // v1.9 (Task 3.2): the target desktop applied (or
                         // rejected) one of our input frames.
                         lastInputAck = frame
+                    }
+                    "media_cmd_evt" -> {
+                        // v0.17.0 (Task 3.4): another device asked us to
+                        // control the phone's current media player. Fire the
+                        // stored notification PendingIntent and ack the hub.
+                        val id = frame.optString("id")
+                        val action = frame.optString("action")
+                        if (id.isNotEmpty()) {
+                            ackScope.launch {
+                                val ok = NotifListener.fireMediaAction(action)
+                                sendMediaAck(id, ok, if (ok) null else "no media action: $action")
+                            }
+                        }
+                    }
+                    "media_state" -> {
+                        // v0.17.0: now-playing state of another device — the
+                        // phone has no media card, ignore (desktop shows it).
+                    }
+                    "media_ack" -> {
+                        // v0.17.0: result of a media_cmd this phone sent (the
+                        // phone UI has no transport buttons yet — remember it
+                        // like lastInputAck for debugging).
+                        lastMediaAck = frame
                     }
                     "screen_frame" -> {
                         // v1.10 (Task 3.3): a JPEG frame from the device we are
@@ -516,6 +565,65 @@ class MastermindService : Service() {
         }
     }
 
+    // v0.17.0 (Task 3.4): push an IMAGE clipboard (base64 PNG/JPEG) to the
+    // fleet. Same echo bookkeeping as sendClip; the hash is over the base64
+    // string so the ClipboardMonitor's image read-back is recognized.
+    fun sendClipImage(imageB64: String): Boolean {
+        if (imageB64.isEmpty()) return false
+        val ws = activeWs ?: return false
+        val id = randomId()
+        return try {
+            ownLastClipId = id
+            lastSentHash = clipHash(imageB64)
+            ws.send(
+                JSONObject()
+                    .put("type", "clip")
+                    .put("id", id)
+                    .put("image_b64", imageB64)
+                    .toString()
+            )
+            true
+        } catch (_: Exception) {
+            ownLastClipId = null
+            false
+        }
+    }
+
+    // v0.17.0 (Task 3.4): report this phone's now-playing state (parsed from a
+    // MediaStyle notification by NotifListener) to the hub.
+    fun sendMediaState(app: String, title: String, artist: String, playing: Boolean, ts: Long): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            ws.send(
+                JSONObject()
+                    .put("type", "media_state")
+                    .put("app", app)
+                    .put("title", title)
+                    .put("artist", artist)
+                    .put("playing", playing)
+                    .put("ts", ts)
+                    .toString()
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // v0.17.0: ack a media_cmd_evt after firing (or failing to fire) the
+    // stored transport PendingIntent.
+    fun sendMediaAck(id: String, ok: Boolean, error: String? = null): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            val frame = JSONObject().put("type", "media_ack").put("id", id).put("ok", ok)
+            if (!ok && error != null) frame.put("error", error.take(200))
+            ws.send(frame.toString())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     // v1.9 (Task 3.2): send ONE remote-input event to a target device over
     // the live socket. `fields` carries the kind + payload (dx/dy, button,
     // key/mods, text). The hub checks cmd_acl, relays as input_evt and routes
@@ -614,6 +722,34 @@ class MastermindService : Service() {
 
     private fun randomId(): String =
         java.util.UUID.randomUUID().toString()
+
+    // v0.17.0 (Task 3.4): write an inbound IMAGE clip to the system clipboard
+    // as a content URI (FileProvider over cacheDir/clip-images). Same
+    // background-write caveat as writeSystemClipboard — the accessibility
+    // service context is preferred when it is connected.
+    private fun writeSystemClipboardImage(imageB64: String, mime: String) {
+        val write = { ctx: Context ->
+            try {
+                val bytes = android.util.Base64.decode(imageB64, android.util.Base64.DEFAULT)
+                val ext = if (mime.contains("jpeg")) "jpg" else "png"
+                val dir = java.io.File(ctx.cacheDir, "clip-images").apply { mkdirs() }
+                val f = java.io.File(dir, "clip-${System.currentTimeMillis()}.$ext")
+                f.writeBytes(bytes)
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    ctx, ctx.packageName + ".fileprovider", f
+                )
+                val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newUri(ctx.contentResolver, "mastermind", uri))
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+        mainHandler.post {
+            val viaMonitor = ClipboardMonitor.instance?.let { write(it) } == true
+            if (!viaMonitor) write(this)
+        }
+    }
 
     // --- protocol frames -------------------------------------------------------
 

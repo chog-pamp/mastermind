@@ -1,10 +1,13 @@
 package me.kranium.mastermind
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.view.accessibility.AccessibilityEvent
 
 // Task 2.2 — automatic clipboard PUSH to the fleet (v1.5 echo-loop guard).
@@ -40,6 +43,8 @@ class ClipboardMonitor : AccessibilityService() {
 
     companion object {
         const val POLL_MS = 2_000L
+        // v0.17.0: stay safely under the hub's 2 MB decoded image cap.
+        const val MAX_IMAGE_BYTES = 1_900_000
 
         // v0.10.1: the running service instance — clipboard WRITES issued
         // from this context are exempt from the Android 13+ background-write
@@ -96,7 +101,32 @@ class ClipboardMonitor : AccessibilityService() {
         val svc = MastermindService.instance ?: return
         if (!MastermindService.status.startsWith("online")) return
         val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val text = cb.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        val primary = cb.primaryClip ?: return
+        val item = primary.getItemAt(0) ?: return
+
+        // v0.17.0 (Task 3.4): an image clip (image/* in the description, or a
+        // content URI item). Read the bytes, base64 them (recompressing if the
+        // image is over the size guard), and push as an image clip. The hash
+        // is over the base64 string — the same convention as inbound image
+        // clips, so the echo-loop guard holds.
+        val isImage = (0 until primary.description.mimeTypeCount).any {
+            primary.description.getMimeType(it).startsWith("image/")
+        }
+        if (isImage) {
+            val b64 = readImageBase64(item) ?: return
+            val h = MastermindService.clipHash(b64)
+            if (!baselineSet) {
+                baselineSet = true
+                MastermindService.lastSentHash = h
+                return
+            }
+            if (h != MastermindService.lastClipHash && h != MastermindService.lastSentHash) {
+                svc.sendClipImage(b64)
+            }
+            return
+        }
+
+        val text = item.coerceToText(this)?.toString().orEmpty()
         if (text.isEmpty()) return
         val h = MastermindService.clipHash(text)
         if (!baselineSet) {
@@ -106,6 +136,46 @@ class ClipboardMonitor : AccessibilityService() {
         }
         if (h != MastermindService.lastClipHash && h != MastermindService.lastSentHash) {
             svc.sendClip(text)
+        }
+    }
+
+    /** Read a clipboard image item → base64 (PNG/JPEG), or null. */
+    private fun readImageBase64(item: ClipData.Item): String? {
+        val uri = item.uri ?: return null
+        val raw = try {
+            contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (raw.isEmpty()) return null
+        var out = raw
+        if (out.size > MAX_IMAGE_BYTES) {
+            out = downscale(raw) ?: return null
+        }
+        if (out.size > MAX_IMAGE_BYTES) return null
+        return Base64.encodeToString(out, Base64.NO_WRAP)
+    }
+
+    /** Decode → sample down to ≤1600 px → JPEG-compress until under the guard. */
+    private fun downscale(raw: ByteArray): ByteArray? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600) sample *= 2
+            val bmp = BitmapFactory.decodeByteArray(
+                raw, 0, raw.size, BitmapFactory.Options().apply { inSampleSize = sample }
+            ) ?: return null
+            for (q in intArrayOf(80, 60, 45, 30)) {
+                val bos = java.io.ByteArrayOutputStream()
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, bos)
+                val bytes = bos.toByteArray()
+                if (bytes.size <= MAX_IMAGE_BYTES) return bytes
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 }

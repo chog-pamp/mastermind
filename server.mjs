@@ -221,6 +221,17 @@ function migrate011() {
 }
 migrate011();
 
+// Task 3.4 (v0.17.0): image clipboard. clip_history gains image_mime +
+// image_b64 (the base64 PNG/JPEG as pushed; ~2 MB decoded cap enforced in the
+// `clip` handler). Text clips keep image_* NULL — existing rows are untouched
+// and every old query keeps working. Same pragma-check pattern as 009.
+function migrate012() {
+  const clipCols = new Set(db.pragma('table_info(clip_history)').map(c => c.name));
+  if (!clipCols.has('image_mime')) db.exec('ALTER TABLE clip_history ADD COLUMN image_mime TEXT');
+  if (!clipCols.has('image_b64')) db.exec('ALTER TABLE clip_history ADD COLUMN image_b64 TEXT');
+}
+migrate012();
+
 // Folder root for every share (created at boot above; gitignored).
 const SHARES_ROOT = join(ROOT, 'data', 'shares');
 
@@ -343,6 +354,50 @@ const pendingInput = new Map();
 // slow phone can never build a backlog — it just skips intermediate frames.
 const SCREEN_MAX_B64 = 300 * 1024; // ~300 KB base64 JPEG per screen_frame
 const screenSubs = new Map();
+
+// v0.17.0 (Task 3.4): media state + transport relay.
+// mediaState: deviceId -> { app, title, artist, playing, ts } (latest only,
+// in memory — a now-playing snapshot is worthless after a restart). Fanned
+// out to every OTHER online device on each media_state frame and served by
+// GET /media. pendingMedia: media_cmd relays awaiting media_ack from the
+// TARGET socket; id -> { from, target, timer }.
+const mediaState = new Map();
+const pendingMedia = new Map();
+const MEDIA_ACTIONS = new Set(['play', 'pause', 'next', 'prev']);
+
+// v0.17.0: image clipboard validation. 2 MB decoded cap; the mime is derived
+// from the magic bytes (never trusted from the client). Returns { mime } or
+// { error }.
+const CLIP_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+const CLIP_IMAGE_MAX_B64 = Math.ceil(CLIP_IMAGE_MAX_BYTES * 4 / 3) + 16;
+function clipImageInfo(b64) {
+  if (typeof b64 !== 'string' || b64.length === 0) return { error: 'empty image' };
+  if (b64.length > CLIP_IMAGE_MAX_B64) {
+    return { error: `image too large (${b64.length} b64 chars > ${CLIP_IMAGE_MAX_B64})` };
+  }
+  let buf;
+  try { buf = Buffer.from(b64, 'base64'); } catch { return { error: 'invalid base64' }; }
+  if (buf.length === 0) return { error: 'invalid base64' };
+  if (buf.length > CLIP_IMAGE_MAX_BYTES) {
+    return { error: `image too large (${buf.length} bytes > ${CLIP_IMAGE_MAX_BYTES})` };
+  }
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { mime: 'image/png' };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mime: 'image/jpeg' };
+  }
+  return { error: 'unsupported image format (PNG or JPEG only)' };
+}
+
+function failPendingMediaFor(device) {
+  for (const [id, p] of pendingMedia) {
+    if (p.from === device || p.target === device) {
+      clearTimeout(p.timer);
+      pendingMedia.delete(id);
+    }
+  }
+}
 
 // Hand one frame to a subscriber. Drop-oldest: while a send is in flight the
 // newest frame replaces whatever was pending (the pending slot is only ever
@@ -658,12 +713,26 @@ function onConnection(ws, cnDevice) {
       // RULE — the newest known clip follows so a reconnecting device is
       // current at once. Old clients ignore unknown frame types.
       const latestClip = db.prepare(
-        'SELECT id, from_device, text FROM clip_history ORDER BY created_at DESC, rowid DESC LIMIT 1'
+        `SELECT id, from_device, text, image_mime, image_b64 FROM clip_history
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`
       ).get();
       if (latestClip) {
-        sendFrame(ws, {
+        const clipFrame = {
           type: 'clip', id: latestClip.id, from: latestClip.from_device, text: latestClip.text,
-        });
+        };
+        if (latestClip.image_mime && latestClip.image_b64) {
+          clipFrame.image_mime = latestClip.image_mime;
+          clipFrame.image_b64 = latestClip.image_b64;
+        }
+        sendFrame(ws, clipFrame);
+      }
+      // v0.17.0 (Task 3.4): after the clip catch-up (frame order HARD RULE
+      // hello_ok → presets → actions → clip untouched) replay the latest
+      // now-playing state of every OTHER device so a reconnecting/desktop
+      // client shows the current track without a REST round-trip.
+      for (const [mdev, m] of mediaState) {
+        if (mdev === deviceId) continue;
+        sendFrame(ws, { type: 'media_state', from: mdev, ...m });
       }
       // v1.10 (Task 3.3): a subscriber may still be watching this device from
       // before it (re)connected — re-arm the capture. Post-handshake push, so
@@ -788,24 +857,122 @@ function onConnection(ws, cnDevice) {
       }
       case 'clip': {
         // v1.2 (additive, device → hub): THIS device pushes its clipboard to
-        // the fleet. Cap 64 KB — oversized text gets an error frame, no crash.
-        const text = msg.text;
-        if (typeof text !== 'string' || text.length < 1 || text.length > 65536) {
-          return sendError(ws, 'bad_clip', 'clip requires text:string of 1..65536 chars');
+        // the fleet. v0.17.0 (Task 3.4): a clip may carry `image_b64`
+        // (PNG/JPEG, 2 MB decoded cap) INSTEAD OF or ALONGSIDE text; the mime
+        // is derived from the magic bytes. Text cap stays 64 KB. Oversized /
+        // malformed payloads get an error frame, no crash.
+        const text = typeof msg.text === 'string' ? msg.text : '';
+        const hasText = text.length > 0;
+        const hasImage = typeof msg.image_b64 === 'string' && msg.image_b64.length > 0;
+        if (hasText && text.length > 65536) {
+          return sendError(ws, 'bad_clip', 'clip text must be 1..65536 chars');
+        }
+        if (!hasText && !hasImage) {
+          return sendError(ws, 'bad_clip', 'clip requires text:string of 1..65536 chars or image_b64:base64 PNG/JPEG');
+        }
+        let imageMime = null;
+        if (hasImage) {
+          const info = clipImageInfo(msg.image_b64);
+          if (info.error) {
+            const code = /too large/.test(info.error) ? 'clip_image_too_large' : 'bad_clip_image';
+            return sendError(ws, code, info.error);
+          }
+          imageMime = info.mime;
         }
         const clipId = (typeof msg.id === 'string' && msg.id.length > 0) ? msg.id : randomUUID();
-        db.prepare('INSERT INTO clip_history (id, from_device, text, created_at) VALUES (?, ?, ?, ?)')
-          .run(clipId, deviceId, text, nowIso());
+        db.prepare(`INSERT INTO clip_history
+          (id, from_device, text, image_mime, image_b64, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(clipId, deviceId, text, imageMime, hasImage ? msg.image_b64 : null, nowIso());
         // Task 2.3: prune keeps the 50 newest UNPINNED rows — pinned rows are
         // immune (a pinned clip survives every insert, indefinitely).
         db.prepare(`DELETE FROM clip_history WHERE pinned = 0 AND rowid NOT IN (
           SELECT rowid FROM clip_history WHERE pinned = 0
           ORDER BY created_at DESC, rowid DESC LIMIT 50)`).run();
-        app.log.info({ from: deviceId, len: text.length }, 'clip received — fanning out');
+        app.log.info(
+          { from: deviceId, len: text.length, image: imageMime || undefined },
+          'clip received — fanning out');
         const clipFrame = { type: 'clip', id: clipId, from: deviceId, text };
+        if (hasImage) {
+          clipFrame.image_mime = imageMime;
+          clipFrame.image_b64 = msg.image_b64;
+        }
         for (const [dev, sws] of sockets) {
           if (dev === deviceId) continue; // sender never gets its own clip back
           sendFrame(sws, clipFrame);      // sendFrame guards readyState
+        }
+        return;
+      }
+      case 'media_state': {
+        // v0.17.0 (Task 3.4, additive, device → hub): THIS device's current
+        // now-playing state. { app, title, artist, playing, ts } → kept as the
+        // latest per device (memory only) and fanned out to every OTHER online
+        // device as media_state { from, app, title, artist, playing, ts }.
+        // GET /media serves the same snapshots. Bad payloads get an error
+        // frame; the socket stays up.
+        const appName = typeof msg.app === 'string' ? msg.app.trim() : '';
+        const title = typeof msg.title === 'string' ? msg.title : '';
+        const artist = typeof msg.artist === 'string' ? msg.artist : '';
+        const playing = msg.playing === true;
+        const ts = Number.isInteger(msg.ts) && msg.ts > 0 ? msg.ts : Date.now();
+        if (!appName || appName.length > 64 || title.length > 256 || artist.length > 256) {
+          return sendError(ws, 'bad_media_state',
+            'media_state requires app:string 1..64, title<=256, artist<=256, playing:bool, ts:epoch-ms');
+        }
+        const state = { app: appName, title, artist, playing, ts };
+        mediaState.set(deviceId, state);
+        const mediaFrame = { type: 'media_state', from: deviceId, ...state };
+        for (const [dev, sws] of sockets) {
+          if (dev === deviceId) continue; // sender never gets its own state back
+          sendFrame(sws, mediaFrame);
+        }
+        return;
+      }
+      case 'media_cmd': {
+        // v0.17.0 (Task 3.4, additive, device → hub): transport control for a
+        // target device's now-playing notification. { id?, target, action }
+        // action ∈ play|pause|next|prev. Same cmd_acl source→target denial
+        // matrix as cmd_up/input. The hub forwards media_cmd_evt to the target
+        // (which fires the stored notification PendingIntent) and routes the
+        // target's media_ack back to the sender.
+        const mediaId = (typeof msg.id === 'string' && msg.id.length > 0 && msg.id.length <= 128)
+          ? msg.id : randomUUID();
+        const target = typeof msg.target === 'string' ? msg.target : '';
+        const action = typeof msg.action === 'string' ? msg.action : '';
+        if (!target || !MEDIA_ACTIONS.has(action)) {
+          return sendError(ws, 'bad_media_cmd', 'media_cmd requires target:string and action play|pause|next|prev');
+        }
+        if (db.prepare('SELECT 1 FROM cmd_acl WHERE source_device = ? AND target_device = ? AND allowed = 0')
+              .get(deviceId, target)) {
+          app.log.warn({ from: deviceId, to: target, action }, 'media_cmd denied (cmd_acl)');
+          return sendError(ws, 'media_denied', `target ${target} denied for ${deviceId} (cmd_acl)`);
+        }
+        const tws = sockets.get(target);
+        if (!tws || tws.readyState !== WebSocket.OPEN) {
+          return sendFrame(ws, { type: 'media_ack', id: mediaId, ok: false,
+            error: `target ${target} offline` });
+        }
+        const stale = pendingMedia.get(mediaId);
+        if (stale) clearTimeout(stale.timer);
+        const timer = setTimeout(() => pendingMedia.delete(mediaId), 10_000);
+        pendingMedia.set(mediaId, { from: deviceId, target, timer });
+        sendFrame(tws, { type: 'media_cmd_evt', id: mediaId, from: deviceId, action });
+        return;
+      }
+      case 'media_ack': {
+        // v0.17.0: the TARGET device reports whether it fired the transport
+        // PendingIntent; route the result back to the originating sender.
+        const ackId = typeof msg.id === 'string' ? msg.id : '';
+        const p = pendingMedia.get(ackId);
+        if (!p || p.target !== deviceId) {
+          return sendError(ws, 'unknown_media_ack', 'media_ack does not match a pending media_cmd');
+        }
+        clearTimeout(p.timer);
+        pendingMedia.delete(ackId);
+        const sws = sockets.get(p.from);
+        if (sws && sws.readyState === WebSocket.OPEN) {
+          const ack = { type: 'media_ack', id: ackId, ok: msg.ok === true };
+          if (typeof msg.error === 'string' && msg.error.length <= 200) ack.error = msg.error;
+          sendFrame(sws, ack);
         }
         return;
       }
@@ -966,6 +1133,10 @@ function onConnection(ws, cnDevice) {
       sockets.delete(deviceId);
       failPendingFor(deviceId);
       failPendingInputFor(deviceId);
+      failPendingMediaFor(deviceId);
+      // v0.17.0: now-playing is ephemeral — a device that is gone is not
+      // playing anything. Drop its snapshot so GET /media stays truthful.
+      mediaState.delete(deviceId);
       // v1.10: as a TARGET, this socket can no longer stream. Subscribers are
       // told (error frame) but KEPT: if the device reconnects, the hello path
       // re-arms `screen_watch {on:true}` for them. A subscriber that leaves
@@ -1388,9 +1559,23 @@ app.post('/wg/peers', { preHandler: [deviceAuth, requireEnroller] }, async (req,
 
 app.get('/clips', { preHandler: deviceAuth }, async () => ({
   clips: db.prepare(
-    `SELECT id, from_device, text, pinned, created_at FROM clip_history
+    `SELECT id, from_device, text, image_mime, image_b64, pinned, created_at FROM clip_history
      ORDER BY pinned DESC, created_at DESC, rowid DESC LIMIT 50`)
-    .all().map(r => ({ ...r, pinned: r.pinned === 1 })),
+    .all().map(r => ({
+      ...r,
+      image_mime: r.image_mime || null,
+      image_b64: r.image_b64 || null,
+      pinned: r.pinned === 1,
+    })),
+}));
+
+// --- Task 3.4 (v0.17.0): media now-playing REST -----------------------------
+// Latest media_state per device (in-memory, like the WS fan-out). Device auth
+// only — fleet data, no can_enroll gate. `online` reflects the live socket.
+app.get('/media', { preHandler: deviceAuth }, async () => ({
+  media: [...mediaState.entries()].map(([dev, m]) => ({
+    from_device: dev, ...m, online: sockets.has(dev),
+  })),
 }));
 
 function setClipPinned(id, pinned) {

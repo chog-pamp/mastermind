@@ -44,6 +44,8 @@
         <span class="muted small" id="clip-backend"></span>
       </div>
       <div class="muted small" id="clip-last">waiting for clipboard activity…</div>
+      <!-- v0.17.0 (Task 3.4): image clips received from the fleet -->
+      <div id="clip-images" class="stack"></div>
       <div class="muted tiny">Both directions: this desktop pushes local copies (2 s poll) and applies fleet clips automatically. Echo-loop guarded by content hash.</div>
     </section>
 
@@ -53,6 +55,15 @@
       <div id="notif-feed" class="stack">
         <div class="muted small" id="notif-empty">no mirrored notifications yet…</div>
       </div>
+    </section>
+
+    <!-- Media (v0.17.0 / Task 3.4): now-playing + transport for phone media -->
+    <section class="card">
+      <h2 class="section-title">Media</h2>
+      <div id="media-feed" class="stack">
+        <div class="muted small" id="media-empty">no media reported yet — play something on the phone…</div>
+      </div>
+      <div class="muted small" id="media-result"></div>
     </section>
 
     <!-- Rig commands -->

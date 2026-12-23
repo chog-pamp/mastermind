@@ -88,6 +88,9 @@ object Clips {
         val text: String,
         val pinned: Boolean,
         val createdAt: String,
+        // v0.17.0 (Task 3.4): image clips (null for text clips).
+        val imageMime: String? = null,
+        val imageB64: String? = null,
     )
 
     private fun call(ctx: Context, req: Request): String {
@@ -119,6 +122,8 @@ object Clips {
                         text = o.optString("text"),
                         pinned = o.optBoolean("pinned"),
                         createdAt = o.optString("created_at"),
+                        imageMime = o.optString("image_mime").takeIf { it.isNotEmpty() && it != "null" },
+                        imageB64 = o.optString("image_b64").takeIf { it.isNotEmpty() && it != "null" },
                     )
                 )
             }
