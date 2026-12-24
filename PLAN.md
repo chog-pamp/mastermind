@@ -525,3 +525,30 @@ Anchor steal, phase 1 of the "big one". Screen streaming follows as v0.16.0 and 
 
 - Clipboard: `clip` frame accepts `image_b64` (PNG/JPEG, cap ~2 MB) alongside text; history stores thumbnails; Android clipboard card renders image previews; Android push of image clips.
 - Media controls: Android `MediaSession` listener (or MediaStyle notification from NotifListener) → `media_state {app, title, artist, playing, art_b64?}` → hub → desktop MPRIS2 (playerctl); phone UI transport buttons → `media_cmd {action: play|pause|next|prev}`; desktop→phone control via existing notify path.
+
+---
+
+# Plan v0.18.0 — Task 3.5 Phone→phone control (PhoneBox-style: Graphene → Huawei)
+
+leo's goal: control the Huawei (Android 10 / EMUI, API 29) from the Pixel (GrapheneOS) — view its screen, tap/swipe/type, Home/Back/Recents. No root, no PC. Reuses the v1.9 input relay and v1.10 screen relay — both already device-agnostic on the hub; the missing parts are Android-side capture + injection.
+
+## Prerequisite (leo, 5 min)
+- Huawei must be enrolled: Pixel app → Settings → Onboarding → Enroll new device → id `huawei` → Copy bundle → install v0.17.0 APK on Huawei (minSdk 26 → Android 10 OK) → paste bundle → connect. Huawei then shows in PEERS.
+
+## New Android (target phone = Huawei)
+- **Screen source** `ScreenSourceService`: MediaProjection capture (user grants the system "start recording" dialog once per session; persistent notification). ImageReader/VirtualDisplay → Bitmap → JPEG ≤720p, 2–4 fps, q≈60 → WS `screen_frame` on `screen_watch`. Cap `screen_src` advertised in hello when capture is available. EMUI: prompt leo to allow background/battery-unrestricted for the app.
+- **Input sink**: extend the existing accessibility service (`ClipboardMonitor` → `MastermindAccessibility`) with `dispatchGesture` (tap, long-press, swipe paths) in absolute coords, `performGlobalAction` BACK/HOME/RECENTS, and text typing via `ACTION_SET_TEXT` on the focused node. Cap `input_sink` advertised when accessibility is enabled. No Shizuku needed for touch.
+
+## Hub (protocol v1.12 additive note, no frame changes)
+- `screen_sub {target}` accepts targets advertising `screen_src` (in addition to Rust client's `screen`); `input {target, kind}` accepts targets with `input_sink`. Pass-through relay unchanged.
+- New absolute input kinds relayed verbatim: `tap {x, y}`, `longpress {x, y}`, `swipe {x1, y1, x2, y2, ms}`, `global {action: back|home|recents}`.
+
+## Viewer (Pixel side)
+- Existing fullscreen viewer works for any `screen_src` target; touch mapping switches to ABSOLUTE for phone sources (view point → frame w/h coords → tap/swipe events); nav row Back/Home/Recents → `global` events. Desktop Rust client ignores the new absolute kinds (relay is verbatim; unknown kinds rejected by hub only if invalid).
+
+## Tests (live, hub-side with simulated phone source/sink)
+- screen_sub to a `screen_src` target → watch on, frames relayed; input tap/swipe/global relayed + acked; ACL deny; caps gating (target without screen_src refused).
+- Regressions: input/actions/notify/screen/media tests.
+
+## Unverified (leo-side)
+- Real MediaProjection dialog + EMUI background behaviour on the Huawei; accessibility gesture dispatch on EMUI; touch mapping feel on the Pixel.
