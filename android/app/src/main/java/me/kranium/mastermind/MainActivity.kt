@@ -93,9 +93,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -428,6 +430,19 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     // v0.12.0: the toggle moved to the SETTINGS page.
     var autoSync by remember { mutableStateOf(ConfigStore.clipboardAutoSync(ctx)) }
     var a11yOn by remember { mutableStateOf(ClipboardMonitor.isEnabled(ctx)) }
+    // Task 3.5 (v0.18.0): MediaProjection screen source for phone→phone viewing.
+    var screenActive by remember { mutableStateOf(ScreenSourceService.isActive) }
+    val captureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val data = res.data
+        if (res.resultCode == android.app.Activity.RESULT_OK && data != null) {
+            ScreenSourceService.start(ctx, res.resultCode, data)
+            screenActive = true
+        } else {
+            Toast.makeText(ctx, "screen capture not granted", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // Task 3.1 — notification mirror: SETTINGS toggle + listener-grant state,
     // HOME bell sheet (REST list merged with live pushes from the service).
@@ -706,6 +721,10 @@ fun ConfigScreen(incomingUri: Uri? = null) {
             fleetClip = MastermindService.latestClip
             a11yOn = ClipboardMonitor.isEnabled(ctx)
             notifAccessOn = NotifListener.isEnabled(ctx)
+            screenActive = ScreenSourceService.isActive
+            // v0.18.0: keep the advertised caps live (input_sink / screen_src)
+            // without waiting for a service event.
+            MastermindService.refreshCaps(ctx)
             notifPush = MastermindService.recentNotifications
             if (tick % 15 == 0) refreshFleet()
             tick++
@@ -804,7 +823,9 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                             ScreenViewerPage(
                                 target = st,
                                 online = row != null && row.optInt("online") == 1,
-                                hasInput = row != null && deviceHasCap(row, "input"),
+                                hasInput = row != null && (deviceHasCap(row, "input") ||
+                                    deviceHasCap(row, "input_sink")),
+                                absolute = row != null && deviceHasCap(row, "screen_src"),
                                 send = { fields ->
                                     MastermindService.instance?.sendInput(st, fields) == true
                                 },
@@ -875,6 +896,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                         a11yOn = a11yOn,
                         mirrorOn = mirrorOn,
                         notifAccessOn = notifAccessOn,
+                        screenActive = screenActive,
                         caps = caps,
                         setupOpen = setupOpen,
                         onToggleSetup = { setupOpen = !setupOpen },
@@ -957,6 +979,21 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                             } catch (_: Exception) {
                                 Toast.makeText(ctx, "no notification access screen", Toast.LENGTH_SHORT).show()
                             }
+                        },
+                        // Task 3.5 (v0.18.0): start/stop the MediaProjection
+                        // screen source (phone→phone viewing).
+                        onShareScreen = {
+                            try {
+                                val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+                                    as android.media.projection.MediaProjectionManager
+                                captureLauncher.launch(mpm.createScreenCaptureIntent())
+                            } catch (_: Exception) {
+                                Toast.makeText(ctx, "screen capture unavailable", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onStopScreen = {
+                            ScreenSourceService.stop(ctx)
+                            screenActive = false
                         },
                         onRefreshTrust = { refreshTrust() }
                     )
@@ -1883,14 +1920,18 @@ private fun PeersPage(
                             // Task 3.3 (v1.10): devices advertising `screen`
                             // offer a live view (viewing works even without an
                             // input backend — touch control then stays off).
-                            if (online && deviceHasCap(d, "screen")) {
+                            // v0.18.0 (Task 3.5): Android MediaProjection
+                            // sources advertise `screen_src` — same View entry.
+                            if (online && (deviceHasCap(d, "screen") || deviceHasCap(d, "screen_src"))) {
                                 TextButton(
                                     modifier = Modifier.heightIn(min = 48.dp),
                                     onClick = { onView(d.optString("id")) }
                                 ) { Text("View") }
                             }
                             // Task 3.2 (v1.9): only devices advertising `input`
-                            // offer remote control; must be online.
+                            // (desktop touchpad) offer the relative Control
+                            // screen; must be online. Phone sinks (input_sink)
+                            // are driven from the viewer's absolute touch.
                             if (online && deviceHasCap(d, "input")) {
                                 TextButton(
                                     modifier = Modifier.heightIn(min = 48.dp),
@@ -2270,6 +2311,7 @@ private fun ScreenViewerPage(
     target: String,
     online: Boolean,
     hasInput: Boolean,
+    absolute: Boolean,
     send: (JSONObject) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -2278,6 +2320,11 @@ private fun ScreenViewerPage(
     var frame by remember { mutableStateOf<ImageBitmap?>(null) }
     var lastSeq by remember { mutableStateOf(-1L) }
     var status by remember { mutableStateOf("waiting for frames…") }
+    // v0.18.0 (Task 3.5): absolute touch needs the frame's real pixel size and
+    // the on-screen size of the fitted image box.
+    var frameW by remember { mutableStateOf(0) }
+    var frameH by remember { mutableStateOf(0) }
+    var viewSize by remember { mutableStateOf(IntSize.Zero) }
     val control = online && hasInput
 
     // Subscribe while this page is composed; leaving (button, system Back or
@@ -2300,6 +2347,8 @@ private fun ScreenViewerPage(
                 }
                 if (bmp != null) {
                     frame = bmp
+                    frameW = f.w
+                    frameH = f.h
                     status = "${f.w}×${f.h}"
                 } else {
                     status = "undecodable frame"
@@ -2313,8 +2362,58 @@ private fun ScreenViewerPage(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(target, control) {
+            .onSizeChanged { viewSize = it }
+            .pointerInput(target, control, absolute) {
                 if (!control) return@pointerInput
+                if (absolute) {
+                    // v0.18.0 (Task 3.5): ABSOLUTE mapping for phone sources —
+                    // view point → frame w/h coords (ContentScale.Fit box).
+                    // short press = tap, ≥450 ms = longpress, drag = swipe.
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downAt = android.os.SystemClock.uptimeMillis()
+                        var last = down.position
+                        var moved = 0f
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            val p = pressed.first().position
+                            moved += abs(p.x - last.x) + abs(p.y - last.y)
+                            last = p
+                            pressed.forEach { it.consume() }
+                        }
+                        val dur = android.os.SystemClock.uptimeMillis() - downAt
+                        val fw = frameW
+                        val fh = frameH
+                        val vw = viewSize.width
+                        val vh = viewSize.height
+                        if (fw <= 0 || fh <= 0 || vw <= 0 || vh <= 0) return@awaitEachGesture
+                        val scale = minOf(vw.toFloat() / fw, vh.toFloat() / fh)
+                        val offX = (vw - fw * scale) / 2f
+                        val offY = (vh - fh * scale) / 2f
+                        fun mapX(x: Float) = ((x - offX) / scale).roundToInt().coerceIn(0, fw - 1)
+                        fun mapY(y: Float) = ((y - offY) / scale).roundToInt().coerceIn(0, fh - 1)
+                        if (moved < 24f) {
+                            val x = mapX(down.position.x)
+                            val y = mapY(down.position.y)
+                            val kind = if (dur >= 450) "longpress" else "tap"
+                            send(JSONObject().put("kind", kind).put("x", x).put("y", y))
+                            buzz()
+                        } else {
+                            val x1 = mapX(down.position.x)
+                            val y1 = mapY(down.position.y)
+                            val x2 = mapX(last.x)
+                            val y2 = mapY(last.y)
+                            val ms = dur.coerceIn(80L, 5000L).toInt()
+                            send(
+                                JSONObject().put("kind", "swipe")
+                                    .put("x1", x1).put("y1", y1)
+                                    .put("x2", x2).put("y2", y2).put("ms", ms)
+                            )
+                        }
+                    }
+                } else {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val downAt = android.os.SystemClock.uptimeMillis()
@@ -2358,6 +2457,7 @@ private fun ScreenViewerPage(
                         buzz()
                     }
                 }
+                }
             },
         contentAlignment = Alignment.Center
     ) {
@@ -2389,12 +2489,34 @@ private fun ScreenViewerPage(
             OutlinedButton(
                 modifier = Modifier.heightIn(min = 48.dp),
                 onClick = onBack
-            ) { Text("← Back") }
+            ) { Text(if (absolute) "✕ Exit" else "← Back") }
             Text(
                 "$target · $status" + (if (control) "" else " · view only"),
                 color = Color(0xFFD0D0D0),
                 style = MaterialTheme.typography.bodySmall
             )
+        }
+        // v0.18.0 (Task 3.5): phone nav keys → `global` input events.
+        if (absolute && control) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                for ((label, action) in listOf(
+                    "◀ Back" to "back", "● Home" to "home", "▢ Recents" to "recents"
+                )) {
+                    OutlinedButton(
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = {
+                            send(JSONObject().put("kind", "global").put("action", action))
+                            buzz()
+                        }
+                    ) { Text(label) }
+                }
+            }
         }
     }
 }
@@ -2857,6 +2979,7 @@ private fun SettingsPage(
     a11yOn: Boolean,
     mirrorOn: Boolean,
     notifAccessOn: Boolean,
+    screenActive: Boolean,
     caps: List<String>,
     setupOpen: Boolean,
     onToggleSetup: () -> Unit,
@@ -2876,6 +2999,8 @@ private fun SettingsPage(
     onOpenA11y: () -> Unit,
     onMirror: (Boolean) -> Unit,
     onOpenNotifAccess: () -> Unit,
+    onShareScreen: () -> Unit,
+    onStopScreen: () -> Unit,
     onRefreshTrust: () -> Unit,
 ) {
     LazyColumn(
@@ -3221,6 +3346,50 @@ private fun SettingsPage(
                         onClick = onOpenNotifAccess
                     ) { Text("Open notification access") }
                 }
+
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                // Task 3.5 (v0.18.0) — screen source for phone→phone viewing:
+                // system consent dialog once per session, then a persistent
+                // capture notification. The `screen_src` cap is advertised
+                // while the session is active.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Share this screen",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            if (screenActive) "screen source: active — other devices can view and control"
+                            else "screen source: off",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (screenActive) {
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        onClick = onStopScreen
+                    ) { Text("Stop screen sharing") }
+                } else {
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        onClick = onShareScreen
+                    ) { Text("Share screen (system prompt)") }
+                }
+                Text(
+                    "Remote control needs the accessibility service (above). Screen sharing needs the system capture dialog; on EMUI also allow background activity + battery unrestricted for Mastermind.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 HorizontalDivider(
                     thickness = 1.dp,

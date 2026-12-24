@@ -38,6 +38,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -114,16 +116,40 @@ class MastermindService : Service() {
 
         // Caps advertised in hello and shown live on the config screen (v0.2.0).
         // tasker.* stays; everything else runs natively in the app.
-        val CAPS = listOf(
+        // v0.18.0 (Task 3.5): `input_sink` / `screen_src` are DYNAMIC — added by
+        // computeCaps() only while the accessibility service / the
+        // MediaProjection capture session is actually available.
+        val BASE_CAPS = listOf(
             "ping", "tasker", "notify", "open_url", "flashlight",
             "volume", "dnd", "clipboard_write", "shizuku"
         )
+        val CAPS = BASE_CAPS
 
         // Cheap status channel for the config screen (UI polls this).
         @Volatile
         var status: String = "stopped"
         @Volatile var lastError: String? = null
-        @Volatile var caps: List<String> = CAPS
+        @Volatile var caps: List<String> = BASE_CAPS
+
+        /** Effective caps: base + input_sink (a11y on) + screen_src (capture active). */
+        fun computeCaps(ctx: Context): List<String> {
+            val list = BASE_CAPS.toMutableList()
+            if (ClipboardMonitor.isEnabled(ctx)) list.add("input_sink")
+            if (ScreenSourceService.isActive) list.add("screen_src")
+            return list
+        }
+
+        /**
+         * Recompute caps and, when they CHANGED, reconnect so the next hello
+         * carries them (the hub only accepts hello before registration, so a
+         * live session cannot be updated in place).
+         */
+        fun refreshCaps(ctx: Context) {
+            val next = computeCaps(ctx)
+            if (next == caps) return
+            caps = next
+            instance?.requestReconnect()
+        }
 
         // v1.1 preset commands (pushed by the hub after hello) + the latest
         // cmd_up result. v1.3 (Task 2.0a): the catalog carries a `destructive`
@@ -423,6 +449,23 @@ class MastermindService : Service() {
                         // rejected) one of our input frames.
                         lastInputAck = frame
                     }
+                    "input_evt" -> {
+                        // v0.18.0 (Task 3.5): another device wants to control
+                        // THIS phone. Apply via the accessibility service and
+                        // ack the hub (which routes it back to the sender).
+                        val id = frame.optString("id")
+                        if (id.isNotEmpty()) {
+                            ackScope.launch { handleInputEvt(id, frame) }
+                        }
+                    }
+                    "screen_watch" -> {
+                        // v0.18.0 (Task 3.5): hub tells the screen SOURCE to
+                        // start/stop capturing. Only meaningful while
+                        // ScreenSourceService is active; otherwise ignored (the
+                        // hub only sends it to targets advertising screen_src).
+                        val on = frame.optBoolean("on", false)
+                        ScreenSourceService.setWatch(on)
+                    }
                     "media_cmd_evt" -> {
                         // v0.17.0 (Task 3.4): another device asked us to
                         // control the phone's current media player. Fire the
@@ -648,6 +691,82 @@ class MastermindService : Service() {
         }
     }
 
+    // v0.18.0 (Task 3.5): ack an inbound input_evt after applying (or failing to
+    // apply) the gesture. Routed by the hub back to the originating sender.
+    fun sendInputAck(id: String, ok: Boolean, error: String? = null): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            val frame = JSONObject().put("type", "input_ack").put("id", id).put("ok", ok)
+            if (!ok && error != null) frame.put("error", error.take(200))
+            ws.send(frame.toString())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // v0.18.0 (Task 3.5): one captured screen frame (base64 JPEG + real w/h) to
+    // the hub, which relays it to the current viewers with drop-oldest. Only
+    // called by ScreenSourceService while a viewer is watching.
+    fun sendScreenFrame(jpeg: String, w: Int, h: Int): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            ws.send(
+                JSONObject()
+                    .put("type", "screen_frame")
+                    .put("jpeg", jpeg)
+                    .put("w", w)
+                    .put("h", h)
+                    .put("ts", System.currentTimeMillis())
+                    .toString()
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // v0.18.0 (Task 3.5): apply ONE inbound input_evt on this phone. Absolute
+    // kinds (tap/longpress/swipe/global/text) go through the accessibility
+    // service; the relative desktop kinds (move/click/scroll/key) are not
+    // meaningful on a phone → ack ok:false. Always acks (within ~4 s).
+    private suspend fun handleInputEvt(id: String, frame: JSONObject) {
+        val kind = frame.optString("kind")
+        val a11y = ClipboardMonitor.instance
+        if (a11y == null) {
+            sendInputAck(id, false, "accessibility service not enabled")
+            return
+        }
+        if (kind !in setOf("tap", "longpress", "swipe", "global", "text")) {
+            sendInputAck(id, false, "unsupported kind on phone: $kind")
+            return
+        }
+        val res = withTimeoutOrNull(4_000) {
+            suspendCancellableCoroutine<Pair<Boolean, String?>> { cont ->
+                val done = { ok: Boolean, err: String? ->
+                    if (cont.isActive) cont.resume(ok to err)
+                }
+                try {
+                    when (kind) {
+                        "tap" -> a11y.dispatchTap(frame.optInt("x"), frame.optInt("y"), 60L, done)
+                        "longpress" -> a11y.dispatchTap(frame.optInt("x"), frame.optInt("y"), 700L, done)
+                        "swipe" -> a11y.dispatchSwipe(
+                            frame.optInt("x1"), frame.optInt("y1"),
+                            frame.optInt("x2"), frame.optInt("y2"),
+                            frame.optLong("ms", 300L), done
+                        )
+                        "global" -> a11y.performGlobal(frame.optString("action"), done)
+                        "text" -> a11y.setText(frame.optString("text"), done)
+                    }
+                } catch (_: Exception) {
+                    done(false, "input dispatch failed")
+                }
+            }
+        }
+        if (res == null) sendInputAck(id, false, "gesture timeout")
+        else sendInputAck(id, res.first, res.second)
+    }
+
     // v1.10 (Task 3.3): subscribe to / unsubscribe from a target device's
     // screen frames. The hub checks cmd_acl, adds this socket as a subscriber
     // and sends the target `screen_watch {on:true}`; the LAST subscriber
@@ -756,13 +875,26 @@ class MastermindService : Service() {
     // Task 2.3 (protocol v1.6, additive): hello carries `app_version` so the
     // hub's device row (and Fleet UI) shows who runs what — the outdated-old-
     // app-version class of confusion dies here.
-    private fun helloFrame(deviceId: String): String = JSONObject()
-        .put("type", "hello")
-        .put("v", 1)
-        .put("device", deviceId)
-        .put("app_version", UpdateChecker.installedVersion(this))
-        .put("caps", JSONArray(MastermindService.caps))
-        .toString()
+    // v0.18.0 (Task 3.5): caps changed (accessibility toggled, capture session
+    // started/stopped) — close the live socket so connectLoop reconnects and
+    // the new hello advertises the current caps.
+    fun requestReconnect() {
+        try {
+            activeWs?.close(1000, "caps changed")
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun helloFrame(deviceId: String): String {
+        caps = computeCaps(this)
+        return JSONObject()
+            .put("type", "hello")
+            .put("v", 1)
+            .put("device", deviceId)
+            .put("app_version", UpdateChecker.installedVersion(this))
+            .put("caps", JSONArray(caps))
+            .toString()
+    }
 
     private fun sendHb(ws: WebSocket) {
         val frame = JSONObject()

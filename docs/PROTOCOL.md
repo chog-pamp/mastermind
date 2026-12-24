@@ -428,3 +428,76 @@ unchanged: `hello_ok` → `presets` → `actions` → `clip`.
   (title/artist/app/playing) with ⏮ ▶/⏸ ⏭ buttons that send `media_cmd` to
   the device owning that state; the `media_ack` result is shown under the
   card.
+
+## v1.12 (additive — Task 3.5: phone→phone control)
+
+Fully backward compatible: NO new frame types and NO changed frame shapes.
+The only wire-visible changes are (a) two new hello capability names and
+(b) four new `input` kinds. Old clients ignore unknown caps and unknown
+input kinds (Android `when` has no else; the Rust daemon logs and continues).
+Frame order HARD RULE is unchanged: `hello_ok` → `presets` → `actions` →
+`clip`.
+
+### Capabilities
+
+- `screen_src` — an Android target that can CAPTURE its screen
+  (MediaProjection). Advertised in `hello.caps` while the capture session is
+  ACTIVE (the user accepted the system "start recording" dialog and
+  `ScreenSourceService` is running). When the session stops, the cap is
+  dropped and the client reconnects so the next hello reflects it.
+- `input_sink` — an Android target that can INJECT remote input
+  (accessibility service: `dispatchGesture`, `performGlobalAction`,
+  `ACTION_SET_TEXT`). Advertised while the accessibility service is enabled.
+- Both are persisted into `devices.capabilities` by the existing hello rule;
+  `GET /devices` exposes them. A device that has never sent caps has NULL →
+  treated as "no caps".
+
+### Gating (hub)
+
+- `screen_sub { target }` accepts targets advertising `screen` (desktop
+  Rust) OR `screen_src` (Android). A target advertising neither →
+  `error { code: 'screen_no_cap' }`, no `screen_watch` is sent.
+- `input { target, kind, ... }` accepts targets advertising `input`
+  (desktop Rust) OR `input_sink` (Android). A target advertising neither →
+  `error { code: 'input_no_cap' }`, nothing is relayed and no ack is
+  produced.
+- `cmd_acl` denial is checked FIRST and is unchanged (`screen_denied` /
+  `input_denied` win over a missing cap). Offline target handling is
+  unchanged (`screen_target_offline` / `input_ack ok:false`).
+- The relay itself is untouched: `screen_watch`, `screen_frame` (drop-oldest,
+  300 KB base64 cap, w/h 1..16384) and `input_evt` → `input_ack` work
+  verbatim for phone sources/sinks.
+
+### New absolute input kinds (v1.12)
+
+Coordinates are in the TARGET's captured frame pixel space (the viewer maps
+its fitted image box → frame w/h; the phone clamps to its real display).
+
+- `tap { x, y }` — x,y integers 0..100000.
+- `longpress { x, y }` — x,y integers 0..100000.
+- `swipe { x1, y1, x2, y2, ms }` — coordinates 0..100000, `ms` integer
+  1..10000.
+- `global { action }` — `action` ∈ `back` | `home` | `recents`.
+- `text { text }` already exists in v1.9 (1..1024 chars) and is now also
+  applied by the Android sink (ACTION_SET_TEXT on the focused node, clipboard
+  paste fallback).
+- Malformed payloads / unknown kinds → `error { code: 'bad_input' }` (socket
+  stays up), exactly like v1.9. The existing relative kinds (`move`,
+  `click`, `scroll`, `key`) still validate and relay unchanged; a phone sink
+  answers them `input_ack ok:false` ("unsupported kind on phone").
+
+### Android (v0.18.0)
+
+- Target: `ScreenSourceService` (foreground service, type `mediaProjection`,
+  persistent notification) captures ImageReader → Bitmap → JPEG, 2.5 fps
+  (400 ms), quality ~60, longest side ≤1280 px / shortest ≤720 px, and sends
+  `screen_frame` only while `screen_watch {on:true}`. `on:false` stops the
+  capture loop (projection stays alive, idle). `ClipboardMonitor`
+  (accessibility service) is the input sink: `dispatchGesture` for
+  tap/longpress/swipe, `performGlobalAction` for global, `ACTION_SET_TEXT`
+  for text.
+- Controller: the fullscreen viewer maps touch ABSOLUTELY when the target
+  advertises `screen_src` (tap / longpress / swipe) and shows a Back/Home/
+  Recents nav row sending `global`; desktop `screen` targets keep the
+  relative move/click/scroll mapping. PEERS shows View for `screen` OR
+  `screen_src`; the relative Control touchpad stays `input`-only.

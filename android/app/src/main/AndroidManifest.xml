@@ -4,6 +4,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Task 3.5 (v0.18.0): MediaProjection capture runs in a foreground
+         service of type mediaProjection (Android 14+ requires the permission). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- In-app self-updater (Task 1.4b3): normal permission; the actual
          grant is the one-time "Install unknown apps" toggle in settings. -->
@@ -41,14 +44,23 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Task 3.5 (v0.18.0) — ScreenSourceService: MediaProjection screen
+             capture for phone→phone viewing. Started only after the user
+             accepts the system "start recording" dialog; advertises the
+             `screen_src` cap while active. -->
+        <service
+            android:name=".ScreenSourceService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
         <!-- Task 2.2 — ClipboardMonitor: the only sanctioned way to READ the
-             system clipboard in the background on Android 10+. Minimal config
-             (no window content); the 2 s clipboard poll runs only while the
-             WS session is online and the auto-sync toggle is on. -->
+             system clipboard in the background on Android 10+. Task 3.5 adds
+             gesture dispatch + ACTION_SET_TEXT (input sink) — see
+             res/xml/clipboard_service.xml. -->
         <service
             android:name=".ClipboardMonitor"
             android:exported="false"
-            android:label="Mastermind clipboard sync"
+            android:label="Mastermind clipboard &amp; remote control"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />

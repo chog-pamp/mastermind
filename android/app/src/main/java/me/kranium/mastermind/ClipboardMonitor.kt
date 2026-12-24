@@ -1,14 +1,18 @@
 package me.kranium.mastermind
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.Path
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
 // Task 2.2 — automatic clipboard PUSH to the fleet (v1.5 echo-loop guard).
 //
@@ -82,12 +86,127 @@ class ClipboardMonitor : AccessibilityService() {
         instance = this
         baselineSet = false // fresh service session → re-baseline
         handler.postDelayed(poll, POLL_MS)
+        // v0.18.0 (Task 3.5): advertise `input_sink` now that gestures work.
+        MastermindService.refreshCaps(this)
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(poll)
         instance = null
         super.onDestroy()
+        // v0.18.0: drop `input_sink` from the next hello.
+        MastermindService.refreshCaps(this)
+    }
+
+    // --- v0.18.0 (Task 3.5): INPUT SINK — remote gestures for the phone --------
+    // MastermindService routes inbound `input_evt` here. All calls hop to the
+    // main looper (dispatchGesture / performGlobalAction require it) and report
+    // through onResult(ok, error) exactly once.
+    //
+    // Absolute coordinates are in the TARGET's frame space; the caller (viewer)
+    // maps from the displayed image, and Android clamps to the real display.
+
+    /** Tap (60 ms) or long-press (700 ms) at absolute x/y. */
+    fun dispatchTap(x: Int, y: Int, durationMs: Long, onResult: (Boolean, String?) -> Unit) {
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        dispatchPath(path, durationMs, onResult)
+    }
+
+    /** Swipe from (x1,y1) to (x2,y2) over `ms` milliseconds. */
+    fun dispatchSwipe(
+        x1: Int, y1: Int, x2: Int, y2: Int, ms: Long, onResult: (Boolean, String?) -> Unit
+    ) {
+        val path = Path().apply {
+            moveTo(x1.toFloat(), y1.toFloat())
+            lineTo(x2.toFloat(), y2.toFloat())
+        }
+        dispatchPath(path, ms, onResult)
+    }
+
+    private fun dispatchPath(path: Path, durationMs: Long, onResult: (Boolean, String?) -> Unit) {
+        val stroke = GestureDescription.StrokeDescription(
+            path, 0L, durationMs.coerceIn(20L, 10_000L)
+        )
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        handler.post {
+            val accepted = try {
+                dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onResult(true, null)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onResult(false, "gesture cancelled")
+                    }
+                }, handler)
+            } catch (_: Exception) {
+                false
+            }
+            if (!accepted) onResult(false, "gesture dispatch refused")
+        }
+    }
+
+    /** GLOBAL_ACTION_BACK / HOME / RECENTS. */
+    fun performGlobal(action: String, onResult: (Boolean, String?) -> Unit) {
+        val code = when (action) {
+            "back" -> GLOBAL_ACTION_BACK
+            "home" -> GLOBAL_ACTION_HOME
+            "recents" -> GLOBAL_ACTION_RECENTS
+            else -> {
+                onResult(false, "unknown global action")
+                return
+            }
+        }
+        handler.post {
+            val ok = try {
+                performGlobalAction(code)
+            } catch (_: Exception) {
+                false
+            }
+            onResult(ok, if (ok) null else "global action refused")
+        }
+    }
+
+    /**
+     * Type into the focused input field via ACTION_SET_TEXT. Fallback when the
+     * node refuses SET_TEXT: put the text on the clipboard and ACTION_PASTE on
+     * the same focused node (still needs the accessibility service — no
+     * background clipboard restriction here).
+     */
+    fun setText(text: String, onResult: (Boolean, String?) -> Unit) {
+        handler.post {
+            val node = try {
+                rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            } catch (_: Exception) {
+                null
+            }
+            if (node == null) {
+                onResult(false, "no focused input field")
+                return@post
+            }
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text
+                )
+            }
+            val ok = try {
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } catch (_: Exception) {
+                false
+            }
+            if (ok) {
+                onResult(true, null)
+                return@post
+            }
+            val pasted = try {
+                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("mastermind", text))
+                node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            } catch (_: Exception) {
+                false
+            }
+            onResult(pasted, if (pasted) null else "text input failed")
+        }
     }
 
     // Events are ignored — the config only keeps the service resident.

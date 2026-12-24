@@ -467,9 +467,49 @@ function inputPayloadError(msg) {
       if (typeof msg.text !== 'string' || msg.text.length < 1 || msg.text.length > 1024)
         return 'text requires text:string 1..1024';
       return null;
+    // v1.12 (Task 3.5, additive): ABSOLUTE phone-screen input kinds. Coordinates
+    // are in the TARGET's captured frame space (pixels); the phone sink clamps
+    // them to its real display. Bounds are generous but finite so garbage is
+    // still rejected — the same "unknown/invalid kind → error" rule holds.
+    case 'tap':
+    case 'longpress': {
+      const ok = n => isInt(n) && n >= 0 && n <= 100000;
+      if (!ok(msg.x) || !ok(msg.y))
+        return `${kind} requires x:int, y:int (0..100000)`;
+      return null;
+    }
+    case 'swipe': {
+      const ok = n => isInt(n) && n >= 0 && n <= 100000;
+      if (!ok(msg.x1) || !ok(msg.y1) || !ok(msg.x2) || !ok(msg.y2))
+        return 'swipe requires x1,y1,x2,y2:int (0..100000)';
+      if (!isInt(msg.ms) || msg.ms < 1 || msg.ms > 10000)
+        return 'swipe requires ms:int 1..10000';
+      return null;
+    }
+    case 'global':
+      if (!['back', 'home', 'recents'].includes(msg.action))
+        return 'global requires action: back|home|recents';
+      return null;
     default:
       return `unknown input kind: ${String(kind).slice(0, 32)}`;
   }
+}
+
+// v1.12 (Task 3.5): capability lookup on the persisted hello.caps. A target
+// that has not (re)connected since caps were introduced has capabilities NULL
+// → treated as "no caps" (the hub never guesses a backend on the device's
+// behalf).
+function deviceCaps(deviceId) {
+  const row = db.prepare('SELECT capabilities FROM devices WHERE id = ?').get(deviceId);
+  if (!row || !row.capabilities) return [];
+  try {
+    const caps = JSON.parse(row.capabilities);
+    return Array.isArray(caps) ? caps : [];
+  } catch { return []; }
+}
+function deviceHasCap(deviceId, caps) {
+  const have = deviceCaps(deviceId);
+  return caps.some(c => have.includes(c));
 }
 
 function failPendingInputFor(device) {
@@ -1024,6 +1064,14 @@ function onConnection(ws, cnDevice) {
           app.log.warn({ from: deviceId, to: target, kind: msg.kind }, 'input denied (cmd_acl)');
           return sendError(ws, 'input_denied', `target ${target} denied for ${deviceId} (cmd_acl)`);
         }
+        // v1.12 (Task 3.5): a target must advertise a remote-input backend —
+        // desktop Rust `input` (xdotool/xtest) or Android `input_sink`
+        // (accessibility gestures). No cap → refuse before touching the target.
+        if (!deviceHasCap(target, ['input', 'input_sink'])) {
+          app.log.warn({ from: deviceId, to: target, kind: msg.kind }, 'input refused (no input cap)');
+          return sendError(ws, 'input_no_cap',
+            `target ${target} does not advertise input or input_sink`);
+        }
         const tws = sockets.get(target);
         if (!tws || tws.readyState !== WebSocket.OPEN) {
           return sendFrame(ws, { type: 'input_ack', id: inputId, ok: false,
@@ -1067,6 +1115,14 @@ function onConnection(ws, cnDevice) {
               .get(deviceId, target)) {
           app.log.warn({ from: deviceId, to: target }, 'screen_sub denied (cmd_acl)');
           return sendError(ws, 'screen_denied', `target ${target} denied for ${deviceId} (cmd_acl)`);
+        }
+        // v1.12 (Task 3.5): screen sources are desktop Rust `screen` OR
+        // Android MediaProjection `screen_src`. No cap → refuse (a target
+        // that cannot capture must never be asked to start a watch).
+        if (!deviceHasCap(target, ['screen', 'screen_src'])) {
+          app.log.warn({ from: deviceId, to: target }, 'screen_sub refused (no screen cap)');
+          return sendError(ws, 'screen_no_cap',
+            `target ${target} does not advertise screen or screen_src`);
         }
         const tws = sockets.get(target);
         if (!tws || tws.readyState !== WebSocket.OPEN) {
