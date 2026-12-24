@@ -2302,10 +2302,11 @@ private fun ControlPage(
 // Subscribes on open (screen_sub) and renders the newest screen_frame in a
 // fullscreen, black, aspect-fitted surface; leaving sends screen_unsub and the
 // hub turns the target's capture off (when the last subscriber leaves).
-// Touch is translated into the SAME relative input frames as the Control
-// screen (drag = move, tap = left click, two-finger vertical drag = scroll)
-// through sendInput — only when the target advertises `input`; without it the
-// viewer is view-only.
+// Touch is translated through sendInput — only when the target advertises a
+// control backend; without it the viewer is view-only. v0.18.0 (Task 3.5):
+// desktop `screen` targets keep the RELATIVE frames (drag = move, tap = left
+// click, two-finger vertical drag = scroll); `screen_src` phone targets get
+// ABSOLUTE tap/longpress/swipe mapped to the frame + a Back/Home/Recents row.
 @Composable
 private fun ScreenViewerPage(
     target: String,
