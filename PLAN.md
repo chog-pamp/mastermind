@@ -552,3 +552,38 @@ leo's goal: control the Huawei (Android 10 / EMUI, API 29) from the Pixel (Graph
 
 ## Unverified (leo-side)
 - Real MediaProjection dialog + EMUI background behaviour on the Huawei; accessibility gesture dispatch on EMUI; touch mapping feel on the Pixel.
+
+---
+
+# Plan v0.19.0 — Task 3.6 Control panel (PhoneBox-style widget dashboard)
+
+leo: "a control panel with a similar look to phonebox's widget system" — cloud-first (hub), not LAN-only like PhoneBox. Phone side renders a grid of widget cards fed by the hub.
+
+## Hub (migration 013)
+- Table `widgets(id TEXT PK, type TEXT, title TEXT, config TEXT JSON, page INTEGER DEFAULT 0, position INTEGER, size TEXT DEFAULT 'md', enabled INTEGER DEFAULT 1, created_at TEXT)`.
+- Widget type registry (hub constant): `connection` (status card), `actions` (quick-run actions), `fleet` (devices), `system` (rig uptime/mem/disk/load), `pm2` (pm2 jlist summary), `docker` (container count), `media` (now-playing), `clip` (latest clip), `notifications` (last 5). Each: {type, name, description, size, default_config}.
+- Seed defaults page 0: connection, actions, fleet, system, pm2, media, clip, notifications.
+- REST (device-auth): GET /widgets → {types:[...], widgets:[...]}; POST /widgets {type,title?,config?}; PATCH /widgets/:id {title?,config?,size?,enabled?}; DELETE /widgets/:id; POST /widgets/reorder {order:[ids]}. Writes can_enroll-gated.
+- Data: GET /widgets/data → { ts, data: { <widget_id>: {...payload} } } computed hub-side on demand (5s cache):
+  - connection: {online, device, app_version, hub}
+  - actions: enabled actions [{id,label,kind,target,destructive}]
+  - fleet: [{id, online, battery?, charging?, app_version, caps[]}]
+  - system: {uptime_s, mem_used_pct, mem_total, disk_used_pct, disk_free, load1} (os + statvfs; hub runs on the rig)
+  - pm2: {online, total, names[]} (execFile `pm2 jlist`)
+  - docker: {running, total} or null (execFile `docker ps -q` / `docker ps -aq`; null if docker missing)
+  - media: [{device, app, title, artist, playing}]
+  - clip: {text, from, ts, has_image, pinned}
+  - notifications: [{app,title,text,ts,from}]
+
+## Android (v0.19.0, versionCode 22)
+- PANEL tab replaces HOME as the first bottom-nav tab (tabs: PANEL · PEERS · FILES · CLIPS · SETTINGS): scrollable grid of widget cards (2 columns, `wide`/`sm` variants), each card: uppercase title, big value, sub-line, tap → navigate (fleet→PEERS, clip→CLIPS, notifications→sheet, media→transport, actions→run with PIN dialog if destructive).
+- `connection` widget = status chip + device id + app version (replaces HOME header). `actions` widget = quick-run buttons (from /actions catalog).
+- Poll GET /widgets/data every 15 s while PANEL visible + pull-to-refresh; 5s cache hub-side.
+- Widget manager (admin only, from PANEL ⋮ → Edit panel): list of current widgets (reorder up/down, remove, toggle) + add from type catalog. Server-persisted.
+- Existing pages unchanged.
+
+## Out of scope v0.19.0
+- Desktop panel (future), third-party widget sources (GitHub/HN/HA/Bambu — own tasks), sparkline charts.
+
+## Tests (live)
+- test/widgets-test.mjs: registry + seeds; CRUD + reorder (can_enroll vs 403); data shapes for every provider (system numbers sane, pm2 names, fleet entries, clip/media/notifications from existing tables); auth 403 without proxy; regressions (input/actions/notify/screen/media-clip/phone-control).
