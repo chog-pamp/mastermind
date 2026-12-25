@@ -501,3 +501,96 @@ its fitted image box → frame w/h; the phone clamps to its real display).
   Recents nav row sending `global`; desktop `screen` targets keep the
   relative move/click/scroll mapping. PEERS shows View for `screen` OR
   `screen_src`; the relative Control touchpad stays `input`-only.
+
+## v1.13 (additive — Task 3.6: control-panel widgets)
+
+Fully backward compatible: NO new WS frame types and NO changed frame shapes.
+The frame order HARD RULE is unchanged (`hello_ok` → `presets` → `actions` →
+`clip`). Widgets are a pure REST surface: the hub stores the layout and
+computes every card payload; clients only GET the two read endpoints and
+(when `can_enroll`) write the layout.
+
+### Table (migration 013)
+
+`widgets(id TEXT PK, type TEXT, title TEXT, config TEXT JSON, page INTEGER
+DEFAULT 0, position INTEGER DEFAULT 0, size TEXT DEFAULT 'md', enabled INTEGER
+DEFAULT 1, created_at TEXT)`. Seed page 0 with the nine built-in types once
+(a `config` flag guards it so admin edits/deletes survive restarts):
+`connection, actions, fleet, system, pm2, docker, media, clip, notifications`
+(ids = type names).
+
+### Type registry (`GET /widgets` → `types`)
+
+Each entry: `{type, name, description, size, default_config}`. Built-in types
+and default sizes: `connection` md, `actions` wide, `fleet` md, `system` md,
+`pm2` md, `docker` sm, `media` wide, `clip` wide, `notifications` wide.
+`size` is the client's column span hint: `sm`/`md` = half width, `wide` =
+both columns.
+
+### REST (device auth; writes require `can_enroll`)
+
+- `GET /widgets` → `{types:[...], widgets:[{id,type,title,config,page,position,size,enabled,created_at}]}`
+  — any device. `config` is parsed JSON (object). Ordered by page, position, id.
+- `POST /widgets` `{type, title?, config?, size?, page?}` → `201 {ok, widget}`.
+  `type` must be in the registry; `title` defaults to the type name (1..80
+  chars); `size` defaults to the registry size (`sm|md|wide`); `config`
+  defaults to the type's `default_config` (must be a JSON object); `page`
+  defaults to 0. The id is a slug of the title (`title`, `title-2`, …).
+  New rows are appended to the end of their page.
+- `PATCH /widgets/:id` `{title?, config?, size?, enabled?}` → `{ok, widget}`.
+  Only the listed fields change; same validation as POST. `enabled` is a
+  boolean. Type is immutable. Unknown id → 404.
+- `DELETE /widgets/:id` → `{ok, id}`. Unknown id → 404.
+- `POST /widgets/reorder` `{order:[ids]}` → `{ok, widgets}`. `order` is an
+  array of existing widget ids (no duplicates). Listed ids take positions
+  0..N-1 in the given order; any omitted widgets follow in their current
+  order, so a partial reorder never drops a slot. Unknown id → 400.
+- Validation failures (unknown type, bad size, non-object config, bad title,
+  bad page, malformed order) → `400 {error}`. Non-enroller writes → 403.
+
+### Data (`GET /widgets/data`, any device)
+
+`{ts, data: {<widget_id>: <payload>}}` — `data` has one key per widget row
+(id), computed hub-side on demand. Non-connection providers are cached ~5 s
+(`ts` is the cache timestamp, so repeated calls inside the window return the
+same `ts`); `connection` is per requesting device and always live. Writes
+invalidate the cache. Unknown types yield `null`.
+
+Payloads:
+
+- `connection`: `{online, device, app_version, hub}` — `online` = the
+  requesting device has a live WS socket; `device` = its id; `app_version`
+  from `devices.app_version`; `hub` = `mind.kranium.me`.
+- `actions`: enabled catalog rows `[{id,label,kind,target,destructive}]`.
+- `fleet`: `[{id, online, battery?, charging?, app_version, caps[]}]`
+  (`battery`/`charging` only when present in the live heartbeat state;
+  `caps` is the parsed capabilities array).
+- `system`: `{uptime_s, mem_used_pct, mem_total, disk_used_pct, disk_free, load1}`
+  from the rig (os + statvfs; mem/disk percentages 0..100, `mem_total` and
+  `disk_free` in bytes).
+- `pm2`: `{online, total, names[]}` from `pm2 jlist`; `null` if pm2 is missing
+  or unparseable.
+- `docker`: `{running, total}` (`docker ps -q` / `docker ps -aq`); `null` if
+  docker is missing.
+- `media`: `[{device, app, title, artist, playing}]` — latest in-memory
+  media_state per device.
+- `clip`: `{text, from, ts, has_image, pinned}` for the newest clip_history
+  row (text truncated to 200 chars); `null` when there are no clips.
+- `notifications`: the 5 newest mirrored notifications as
+  `[{app, title, text, ts, from}]`.
+
+### Android (v0.19.0, versionCode 22)
+
+- Bottom pill nav: `PANEL · PEERS · FILES · CLIPS · SETTINGS`; PANEL replaces
+  HOME and is the first/default tab. Existing pages unchanged.
+- PANEL: scrollable 2-column grid of rounded widget cards (uppercase title,
+  big value, muted sub-line). `wide` spans both columns, `sm`/`md` half.
+  Polls `GET /widgets/data` every 15 s while visible + pull-to-refresh.
+  `connection` renders status chip + device id + app version; `actions` runs
+  quick actions (destructive → local PIN dialog; admins also get edit/new);
+  `fleet` → PEERS; `clip` → CLIPS; `notifications` → existing sheet; `media`
+  renders now-playing + ⏮ ⏸ ⏭ via `media_cmd`; `system`/`pm2`/`docker` render
+  the hub numbers.
+- Widget manager: PANEL ⋮ → Edit panel (admin / `can_enroll` only) — list with
+  up/down reorder, enable toggle, remove, and add from the type catalog;
+  every change is server-persisted through the REST endpoints above.

@@ -300,3 +300,148 @@ object Actions {
         e.message
     }
 }
+
+// --- Task 3.6 (v0.19.0): control-panel widgets --------------------------------
+// The hub owns the layout (`/widgets` rows) and computes every card payload
+// (`/widgets/data`, 5s cache). GET is any-device; ALL writes are can_enroll
+// gated hub-side — a 403 surfaces as the error string the editor shows.
+object Widgets {
+
+    data class Type(
+        val type: String,
+        val name: String,
+        val description: String,
+        val size: String,
+        val defaultConfig: JSONObject,
+    )
+
+    data class Widget(
+        val id: String,
+        val type: String,
+        val title: String,
+        val config: JSONObject,
+        val page: Int,
+        val position: Int,
+        val size: String,
+        val enabled: Boolean,
+    )
+
+    private fun call(ctx: Context, req: Request): String {
+        val cfg = ConfigStore.load(ctx)
+        val mtls = CertAuth.build(ctx)
+        val http = mtls ?: OkHttpClient()
+        val b = if (mtls == null) req.newBuilder().header("x-client-cn", cfg.deviceId) else req.newBuilder()
+        http.newCall(b.build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw Exception("hub said HTTP ${resp.code}: ${body.take(200)}")
+            return body
+        }
+    }
+
+    private fun parseWidget(o: JSONObject): Widget? {
+        val id = o.optString("id")
+        if (id.isEmpty()) return null
+        return Widget(
+            id = id,
+            type = o.optString("type"),
+            title = o.optString("title"),
+            config = o.optJSONObject("config") ?: JSONObject(),
+            page = o.optInt("page", 0),
+            position = o.optInt("position", 0),
+            size = o.optString("size", "md"),
+            enabled = o.optBoolean("enabled", true),
+        )
+    }
+
+    /** GET /widgets → (type catalog, layout rows); null on any failure. */
+    fun list(ctx: Context): Pair<List<Type>, List<Widget>>? = try {
+        val cfg = ConfigStore.load(ctx)
+        val body = call(ctx, Request.Builder().url(cfg.httpBase() + "/widgets").get().build())
+        val o = JSONObject(body)
+        val tArr = o.optJSONArray("types") ?: JSONArray()
+        val wArr = o.optJSONArray("widgets") ?: JSONArray()
+        val types = ArrayList<Type>(tArr.length())
+        for (i in 0 until tArr.length()) {
+            val t = tArr.getJSONObject(i)
+            types.add(
+                Type(
+                    type = t.optString("type"),
+                    name = t.optString("name"),
+                    description = t.optString("description"),
+                    size = t.optString("size", "md"),
+                    defaultConfig = t.optJSONObject("default_config") ?: JSONObject(),
+                )
+            )
+        }
+        val rows = ArrayList<Widget>(wArr.length())
+        for (i in 0 until wArr.length()) parseWidget(wArr.getJSONObject(i))?.let { rows.add(it) }
+        types to rows
+    } catch (_: Exception) {
+        null
+    }
+
+    /** GET /widgets/data → the { <widget_id>: payload } map; null on failure. */
+    fun data(ctx: Context): JSONObject? = try {
+        val cfg = ConfigStore.load(ctx)
+        val body = call(ctx, Request.Builder().url(cfg.httpBase() + "/widgets/data").get().build())
+        JSONObject(body).optJSONObject("data")
+    } catch (_: Exception) {
+        null
+    }
+
+    /** POST /widgets. Returns null on success, error text otherwise. */
+    fun create(ctx: Context, type: String, title: String?): String? = try {
+        val cfg = ConfigStore.load(ctx)
+        val body = JSONObject().put("type", type)
+        if (!title.isNullOrBlank()) body.put("title", title)
+        call(
+            ctx,
+            Request.Builder().url(cfg.httpBase() + "/widgets")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+        )
+        null
+    } catch (e: Exception) {
+        e.message
+    }
+
+    /** PATCH /widgets/:id. Returns null on success, error text otherwise. */
+    fun update(ctx: Context, id: String, body: JSONObject): String? = try {
+        val cfg = ConfigStore.load(ctx)
+        call(
+            ctx,
+            Request.Builder().url(cfg.httpBase() + "/widgets/$id")
+                .patch(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+        )
+        null
+    } catch (e: Exception) {
+        e.message
+    }
+
+    /** DELETE /widgets/:id. Returns null on success, error text otherwise. */
+    fun remove(ctx: Context, id: String): String? = try {
+        val cfg = ConfigStore.load(ctx)
+        call(ctx, Request.Builder().url(cfg.httpBase() + "/widgets/$id").delete().build())
+        null
+    } catch (e: Exception) {
+        e.message
+    }
+
+    /** POST /widgets/reorder {order:[ids]}. Returns null on success, error text otherwise. */
+    fun reorder(ctx: Context, order: List<String>): String? = try {
+        val cfg = ConfigStore.load(ctx)
+        val arr = JSONArray()
+        for (id in order) arr.put(id)
+        call(
+            ctx,
+            Request.Builder().url(cfg.httpBase() + "/widgets/reorder")
+                .post(JSONObject().put("order", arr).toString()
+                    .toRequestBody("application/json".toMediaType()))
+                .build()
+        )
+        null
+    } catch (e: Exception) {
+        e.message
+    }
+}

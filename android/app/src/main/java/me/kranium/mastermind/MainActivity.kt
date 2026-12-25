@@ -51,6 +51,10 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -59,6 +63,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -103,6 +109,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -324,12 +331,13 @@ private fun EmptyRow(label: String) {
 
 // --- Task 2.3 — bottom pill navigation ----------------------------------------
 // Material3 NavigationBar styled as a floating pill (32dp rounded clip,
-// surfaceVariant tint). Pages: HOME / PEERS / FILES / CLIPBOARD / SETTINGS.
+// surfaceVariant tint). Pages: PANEL / PEERS / FILES / CLIPS / SETTINGS.
+// v0.19.0 (Task 3.6): PANEL replaces HOME as the first/default tab.
 private enum class NavTab(val label: String, val glyph: String) {
-    HOME("Home", "⌂"),
+    PANEL("Panel", "▦"),
     PEERS("Peers", "⇉"),
     FILES("Files", "▤"),
-    CLIPBOARD("Clips", "⧉"),
+    CLIPS("Clips", "⧉"),
     SETTINGS("Settings", "⚙")
 }
 
@@ -413,12 +421,20 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var status by remember { mutableStateOf(MastermindService.status) }
     var caps by remember { mutableStateOf(MastermindService.caps) }
     var update by remember { mutableStateOf<UpdateChecker.UpdateInfo?>(null) }
-    var presets by remember { mutableStateOf(MastermindService.presets) }
     // Task 3.0 — the v1.7 action catalog (shell + phone) + editor dialog state.
     var actions by remember { mutableStateOf(MastermindService.actions) }
     var actionDraft by remember { mutableStateOf<ActionDraft?>(null) }
     var actionsMsg by remember { mutableStateOf<String?>(null) }
     var upResult by remember { mutableStateOf(MastermindService.lastUpResult) }
+    // Task 3.6 (v0.19.0) — PANEL widget grid: layout rows + type catalog from
+    // GET /widgets, payloads from GET /widgets/data (5s hub cache, polled 15s
+    // while PANEL is visible). The editor is can_enroll-gated (server enforces).
+    var widgets by remember { mutableStateOf<List<Widgets.Widget>?>(null) }
+    var widgetTypes by remember { mutableStateOf<List<Widgets.Type>>(emptyList()) }
+    var widgetData by remember { mutableStateOf<JSONObject?>(null) }
+    var widgetsMsg by remember { mutableStateOf<String?>(null) }
+    var widgetsRefreshing by remember { mutableStateOf(false) }
+    var showPanelEdit by remember { mutableStateOf(false) }
     // Task 3.2 (v1.9): the PEERS Control screen target (null = PEERS list).
     var controlTarget by rememberSaveable { mutableStateOf<String?>(null) }
     // Task 3.3 (v1.10): the PEERS View screen target (fullscreen viewer).
@@ -692,6 +708,77 @@ fun ConfigScreen(incomingUri: Uri? = null) {
         }.start()
     }
 
+    // Task 3.6 — panel layout + data. refreshWidgets re-reads the rows and the
+    // type catalog; refreshWidgetData pulls the computed payload map. A failed
+    // list leaves the last good rows on screen (null only means "never loaded").
+    fun refreshWidgets() {
+        Thread {
+            val r = Widgets.list(ctx)
+            if (r != null) {
+                widgetTypes = r.first
+                widgets = r.second
+            } else if (widgets == null) {
+                widgets = emptyList()
+            }
+        }.start()
+    }
+
+    fun refreshWidgetData() {
+        Thread {
+            Widgets.data(ctx)?.let { widgetData = it }
+        }.start()
+    }
+
+    // Pull-to-refresh: layout + payload together, spinner cleared when done.
+    fun refreshPanel() {
+        widgetsRefreshing = true
+        Thread {
+            Widgets.list(ctx)?.let { widgetTypes = it.first; widgets = it.second }
+            Widgets.data(ctx)?.let { widgetData = it }
+            widgetsRefreshing = false
+        }.start()
+    }
+
+    // Widget manager mutations (server-persisted; errors land in widgetsMsg).
+    fun widgetAdd(type: String) {
+        Thread {
+            val err = Widgets.create(ctx, type, null)
+            widgetsMsg = err
+            refreshWidgets()
+        }.start()
+    }
+
+    fun widgetMove(w: Widgets.Widget, delta: Int) {
+        val cur = widgets ?: return
+        val list = cur.toMutableList()
+        val i = list.indexOfFirst { it.id == w.id }
+        val j = i + delta
+        if (i < 0 || j < 0 || j >= list.size) return
+        val tmp = list[i]; list[i] = list[j]; list[j] = tmp
+        widgets = list
+        Thread {
+            val err = Widgets.reorder(ctx, list.map { it.id })
+            if (err != null) widgetsMsg = err
+            refreshWidgets()
+        }.start()
+    }
+
+    fun widgetToggle(w: Widgets.Widget) {
+        Thread {
+            val err = Widgets.update(ctx, w.id, JSONObject().put("enabled", !w.enabled))
+            widgetsMsg = err
+            refreshWidgets()
+        }.start()
+    }
+
+    fun widgetRemove(w: Widgets.Widget) {
+        Thread {
+            val err = Widgets.remove(ctx, w.id)
+            widgetsMsg = err
+            refreshWidgets()
+        }.start()
+    }
+
     fun runAction(a: ActionInfo) {
         if (a.destructive && ConfigStore.hasLocalPin(ctx)) {
             pinFor = PinRequest(a.label, a, null)
@@ -705,7 +792,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
 
     // Fetch the trust state once on open: a 403 (this device is not an
     // enroller) is itself the signal that hides the Trust section + Enroll.
-    LaunchedEffect(Unit) { refreshTrust(); refreshShares(); refreshClips(); refreshActions() }
+    LaunchedEffect(Unit) { refreshTrust(); refreshShares(); refreshClips(); refreshActions(); refreshWidgets(); refreshWidgetData() }
 
     // Follow the service status + live caps while the screen is open; every
     // ~15s also refresh the Fleet card's /devices snapshot (cheap: one REST
@@ -715,7 +802,6 @@ fun ConfigScreen(incomingUri: Uri? = null) {
         while (true) {
             status = MastermindService.status
             caps = MastermindService.caps
-            presets = MastermindService.presets
             if (MastermindService.actions.isNotEmpty()) actions = MastermindService.actions
             upResult = MastermindService.lastUpResult
             fleetClip = MastermindService.latestClip
@@ -763,7 +849,16 @@ fun ConfigScreen(incomingUri: Uri? = null) {
 
     // Presentation-only UI state (expand/collapse + selected tab). All of it
     // lives HERE (never leaves composition) so tab switches preserve it.
-    var selectedTab by rememberSaveable { mutableStateOf(NavTab.HOME) }
+    var selectedTab by rememberSaveable { mutableStateOf(NavTab.PANEL) }
+
+    // Task 3.6 — poll the widget payloads every 15 s while PANEL is visible
+    // (the hub caches ~5 s, so this is one cheap GET per 15 s).
+    LaunchedEffect(selectedTab) {
+        while (selectedTab == NavTab.PANEL) {
+            refreshWidgetData()
+            delay(15_000)
+        }
+    }
     var setupOpen by remember { mutableStateOf(hubUrl.isBlank() || deviceId.isBlank()) }
     var trustOpen by remember { mutableStateOf(true) }
     var matrixOpen by remember { mutableStateOf(true) }
@@ -773,21 +868,27 @@ fun ConfigScreen(incomingUri: Uri? = null) {
             // --- page content (selected tab; state preserved across switches)
             Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 when (selectedTab) {
-                    NavTab.HOME -> HomePage(
+                    NavTab.PANEL -> PanelPage(
                         ctx = ctx,
                         deviceId = deviceId,
                         status = status,
                         conn = conn,
                         update = update,
-                        presets = presets,
                         actions = actions,
                         upResult = upResult,
-                        connected = connected,
-                        canEnroll = canEnroll == true,
                         actionsMsg = actionsMsg,
-                        buzz = buzz,
-                        onPinFor = { p -> pinFor = PinRequest(p.label, null, p); pinEntry = ""; pinError = null },
-                        onSendCmdUp = { p -> MastermindService.instance?.sendCmdUp("rig", p.name) == true },
+                        canEnroll = canEnroll == true,
+                        widgets = widgets,
+                        widgetData = widgetData,
+                        widgetsMsg = widgetsMsg,
+                        refreshing = widgetsRefreshing,
+                        onRefresh = { refreshPanel() },
+                        onOpenNotifs = {
+                            showNotifs = true
+                            notifMsg = null
+                            refreshNotifs()
+                        },
+                        onEditPanel = { showPanelEdit = true; widgetsMsg = null },
                         onRunAction = { a -> runAction(a) },
                         onNewAction = {
                             actionsMsg = null
@@ -809,10 +910,11 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                                 destructive = a.destructive,
                             )
                         },
-                        onOpenNotifs = {
-                            showNotifs = true
-                            notifMsg = null
-                            refreshNotifs()
+                        onOpenPeers = { selectedTab = NavTab.PEERS },
+                        onOpenClips = { selectedTab = NavTab.CLIPS },
+                        onMediaCmd = { target, action ->
+                            val sent = MastermindService.instance?.sendMediaCmd(target, action) == true
+                            if (!sent) Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
                         }
                     )
                     NavTab.PEERS -> {
@@ -871,7 +973,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                         onDownload = { downloadFile(it) },
                         onDeleteFile = { deleteFile(it) }
                     )
-                    NavTab.CLIPBOARD -> ClipboardPage(
+                    NavTab.CLIPS -> ClipboardPage(
                         clip = fleetClip,
                         onCopy = { copyClip(it); buzz() },
                         onCopyImage = { b64, mime -> copyImage(b64, mime); buzz() },
@@ -1011,6 +1113,20 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                         onUnpin = { setClipPinned(it, false) },
                         onDelete = { deleteClip(it) },
                         onRefresh = { clipsMsg = null; refreshClips() }
+                    )
+                }
+
+                // --- Task 3.6 panel editor (admin only, can_enroll) --------
+                if (showPanelEdit) {
+                    PanelEditorOverlay(
+                        widgets = widgets,
+                        types = widgetTypes,
+                        msg = widgetsMsg,
+                        onBack = { showPanelEdit = false; widgetsMsg = null },
+                        onMove = { w, d -> widgetMove(w, d) },
+                        onToggle = { w -> widgetToggle(w) },
+                        onRemove = { w -> widgetRemove(w) },
+                        onAdd = { t -> widgetAdd(t) }
                     )
                 }
 
@@ -1601,229 +1717,770 @@ private fun ActionEditorDialog(
     )
 }
 
+// --- PANEL: PhoneBox-style widget grid (Task 3.6, v0.19.0) --------------------
+// Replaces the old HOME tab. The hub owns the layout (GET /widgets) and every
+// payload (GET /widgets/data, 5s cache); this page renders rounded cards in a
+// 2-column grid. `wide` cards span both columns; sm/md are half width. Tap
+// targets: fleet→PEERS, clip→CLIPS, notifications→sheet, media→transport.
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HomePage(
+private fun PanelPage(
     ctx: Context,
     deviceId: String,
     status: String,
     conn: ConnState,
     update: UpdateChecker.UpdateInfo?,
-    presets: List<PresetInfo>,
     actions: List<ActionInfo>,
     upResult: String?,
-    connected: Boolean,
-    canEnroll: Boolean,
     actionsMsg: String?,
-    buzz: () -> Unit,
-    onPinFor: (PresetInfo) -> Unit,
-    onSendCmdUp: (PresetInfo) -> Boolean,
+    canEnroll: Boolean,
+    widgets: List<Widgets.Widget>?,
+    widgetData: JSONObject?,
+    widgetsMsg: String?,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    onOpenNotifs: () -> Unit,
+    onEditPanel: () -> Unit,
     onRunAction: (ActionInfo) -> Unit,
     onNewAction: () -> Unit,
     onEditAction: (ActionInfo) -> Unit,
-    onOpenNotifs: () -> Unit,
+    onOpenPeers: () -> Unit,
+    onOpenClips: () -> Unit,
+    onMediaCmd: (String, String) -> Unit,
 ) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
     ) {
-        // Connection header: always-visible context.
-        item(key = "connection") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
+                PanelHeader(deviceId, status, conn, canEnroll, onOpenNotifs, onEditPanel)
+            }
+            update?.let { info ->
+                item(key = "update", span = { GridItemSpan(maxLineSpan) }) {
+                    UpdateBanner(info)
+                }
+            }
+            widgetsMsg?.let { msg ->
+                item(key = "wmsg", span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+            val list = widgets
+            when {
+                list == null -> item(key = "loading", span = { GridItemSpan(maxLineSpan) }) {
+                    LoadingRow("loading panel…")
+                }
+                list.none { it.enabled } -> item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyRow("No widgets — ⋮ → Edit panel to add some.")
+                }
+                else -> items(
+                    items = list.filter { it.enabled },
+                    key = { it.id },
+                    span = { w -> GridItemSpan(if (w.size == "wide") maxLineSpan else 1) }
+                ) { w ->
+                    WidgetBody(
+                        w = w,
+                        payload = widgetData?.opt(w.id),
+                        deviceId = deviceId,
+                        conn = conn,
+                        status = status,
+                        actions = actions,
+                        upResult = upResult,
+                        actionsMsg = actionsMsg,
+                        canEnroll = canEnroll,
+                        onRunAction = onRunAction,
+                        onNewAction = onNewAction,
+                        onEditAction = onEditAction,
+                        onOpenPeers = onOpenPeers,
+                        onOpenClips = onOpenClips,
+                        onOpenNotifs = onOpenNotifs,
+                        onMediaCmd = onMediaCmd
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PanelHeader(
+    deviceId: String,
+    status: String,
+    conn: ConnState,
+    canEnroll: Boolean,
+    onOpenNotifs: () -> Unit,
+    onEditPanel: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "Mastermind",
+                style = MaterialTheme.typography.headlineSmall,
+                modifier = Modifier.weight(1f)
+            )
+            // Notification mirror sheet (bell).
+            Text(
+                "🔔",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.clickable(onClick = onOpenNotifs).padding(6.dp)
+            )
+            // Widget manager (admin only, can_enroll): ⋮ → Edit panel.
+            if (canEnroll) {
+                Text(
+                    "⋮",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.clickable(onClick = onEditPanel).padding(6.dp)
+                )
+            }
+            // Live status chip: colored dot + humanized state label.
+            Card(
+                shape = RoundedCornerShape(999.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatusDot(
+                        color = when (conn) {
+                            ConnState.ONLINE -> StateOnline
+                            ConnState.CONNECTING -> MaterialTheme.colorScheme.primary
+                            ConnState.RECONNECTING -> StateReconnecting
+                            ConnState.STOPPED -> StateStopped
+                        },
+                        pulsing = conn == ConnState.CONNECTING || conn == ConnState.RECONNECTING
+                    )
+                    Text(
+                        when (conn) {
+                            ConnState.ONLINE -> "online"
+                            ConnState.CONNECTING -> "connecting"
+                            ConnState.RECONNECTING -> "reconnecting"
+                            ConnState.STOPPED -> "stopped"
+                        },
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+        }
+        Text(
+            "device: ${deviceId.ifBlank { "not set" }}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            status,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun UpdateBanner(info: UpdateChecker.UpdateInfo) {
+    val ctx = LocalContext.current
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer
+        )
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "Update available: v${info.version}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                Text(
+                    "installed: v${UpdateChecker.installedVersion(ctx)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+            FilledTonalButton(onClick = {
+                UpdateChecker.latest = info
+                UpdateChecker.startDownload(ctx, info.apkUrl)
+                Toast.makeText(ctx, "downloading update…", Toast.LENGTH_SHORT).show()
+            }) { Text("Install") }
+        }
+    }
+}
+
+// One widget card: rounded, compact, uppercase muted title + big value + sub.
+@Composable
+private fun WidgetCard(
+    w: Widgets.Widget,
+    onClick: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val base = Modifier.fillMaxWidth().heightIn(min = 104.dp)
+    Card(
+        modifier = if (onClick != null) base.clickable(onClick = onClick) else base,
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        )
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                w.title.uppercase(Locale.US),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            content()
+        }
+    }
+}
+
+private fun widgetObj(p: Any?): JSONObject? = p as? JSONObject
+private fun widgetArr(p: Any?): JSONArray? = p as? JSONArray
+private fun widgetStr(o: JSONObject?, key: String, fallback: String = "—"): String {
+    val s = o?.optString(key) ?: ""
+    return if (s.isBlank() || s == "null") fallback else s
+}
+private fun fmtUptime(s: Int): String {
+    val d = s / 86400
+    val h = (s % 86400) / 3600
+    val m = (s % 3600) / 60
+    return when {
+        d > 0 -> "${d}d ${h}h"
+        h > 0 -> "${h}h ${m}m"
+        else -> "${m}m"
+    }
+}
+private fun fmtPct(v: Double): String =
+    if (v == Math.floor(v)) "${v.toInt()}%" else String.format(Locale.US, "%.1f%%", v)
+
+@Composable
+private fun WidgetBody(
+    w: Widgets.Widget,
+    payload: Any?,
+    deviceId: String,
+    conn: ConnState,
+    status: String,
+    actions: List<ActionInfo>,
+    upResult: String?,
+    actionsMsg: String?,
+    canEnroll: Boolean,
+    onRunAction: (ActionInfo) -> Unit,
+    onNewAction: () -> Unit,
+    onEditAction: (ActionInfo) -> Unit,
+    onOpenPeers: () -> Unit,
+    onOpenClips: () -> Unit,
+    onOpenNotifs: () -> Unit,
+    onMediaCmd: (String, String) -> Unit,
+) {
+    when (w.type) {
+        "connection" -> {
+            val o = widgetObj(payload)
+            val online = o?.optBoolean("online", false) ?: (conn == ConnState.ONLINE)
+            WidgetCard(w) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    StatusDot(color = if (online) StateOnline else StateStopped, pulsing = false)
                     Text(
-                        "Mastermind",
-                        style = MaterialTheme.typography.headlineSmall,
-                        modifier = Modifier.weight(1f)
-                    )
-                    // Task 3.1 — notification mirror sheet (bell).
-                    Text(
-                        "🔔",
+                        if (online) "ONLINE" else "OFFLINE",
                         style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier
-                            .clickable(onClick = onOpenNotifs)
-                            .padding(6.dp)
+                        color = if (online) StateOnline else MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    // Live status chip: colored dot + humanized state label.
-                    Card(
-                        shape = RoundedCornerShape(999.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            StatusDot(
-                                color = when (conn) {
-                                    ConnState.ONLINE -> StateOnline
-                                    ConnState.CONNECTING -> MaterialTheme.colorScheme.primary
-                                    ConnState.RECONNECTING -> StateReconnecting
-                                    ConnState.STOPPED -> StateStopped
-                                },
-                                pulsing = conn == ConnState.CONNECTING || conn == ConnState.RECONNECTING
-                            )
-                            Text(
-                                when (conn) {
-                                    ConnState.ONLINE -> "online"
-                                    ConnState.CONNECTING -> "connecting"
-                                    ConnState.RECONNECTING -> "reconnecting"
-                                    ConnState.STOPPED -> "stopped"
-                                },
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                    }
                 }
+                val dev = widgetStr(o, "device", deviceId.ifBlank { "not set" })
+                val app = widgetStr(o, "app_version", "—")
                 Text(
-                    "device: ${deviceId.ifBlank { "not set" }}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                // Raw service status (carries the error detail while
-                // reconnecting) — the humanized chip shows the state,
-                // this line keeps the exact service message.
-                Text(
-                    status,
+                    "$dev · v$app",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                Text(
+                    widgetStr(o, "hub", "mind.kranium.me"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 
-        // Update banner — installed vs available, sits under the header.
-        update?.let { info ->
-            item(key = "update") {
-                val ctx = LocalContext.current
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer
-                    )
+        "actions" -> WidgetCard(w) {
+            if (actions.isEmpty()) {
+                Text(
+                    "No actions yet",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            for (a in actions) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    OutlinedButton(
+                        onClick = { onRunAction(a) },
+                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        colors = if (a.destructive) ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ) else ButtonDefaults.outlinedButtonColors()
                     ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            (if (a.destructive) "⚠ " else "") + a.label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (canEnroll) {
+                        TextButton(
+                            onClick = { onEditAction(a) },
+                            contentPadding = PaddingValues(4.dp),
+                            modifier = Modifier.heightIn(min = 40.dp)
+                        ) { Text("✎") }
+                    }
+                }
+            }
+            if (canEnroll) {
+                TextButton(
+                    onClick = onNewAction,
+                    modifier = Modifier.heightIn(min = 40.dp)
+                ) { Text("＋ New action") }
+            }
+            actionsMsg?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            upResult?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
+        "fleet" -> {
+            val arr = widgetArr(payload)
+            WidgetCard(w, onClick = onOpenPeers) {
+                if (arr == null) {
+                    Text("—", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "fleet unavailable",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    var online = 0
+                    for (i in 0 until arr.length()) {
+                        if (arr.optJSONObject(i)?.optBoolean("online") == true) online++
+                    }
+                    Text(
+                        "$online/${arr.length()} ONLINE",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    for (i in 0 until minOf(arr.length(), 3)) {
+                        val d = arr.optJSONObject(i) ?: continue
+                        val on = d.optBoolean("online")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            StatusDot(color = if (on) StateOnline else StateStopped, pulsing = false)
                             Text(
-                                "Update available: v${info.version}",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Text(
-                                "installed: v${UpdateChecker.installedVersion(ctx)}",
+                                d.optString("id"),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val bat = if (d.has("battery")) "${d.optInt("battery")}%" else ""
+                            Text(
+                                bat.ifBlank { if (on) "online" else "offline" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        FilledTonalButton(onClick = {
-                            UpdateChecker.latest = info
-                            UpdateChecker.startDownload(ctx, info.apkUrl)
-                            Toast.makeText(ctx, "downloading update…", Toast.LENGTH_SHORT).show()
-                        }) { Text("Install") }
+                    }
+                    if (arr.length() > 3) {
+                        Text(
+                            "+${arr.length() - 3} more",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
         }
 
-        // Actions (Task 3.0, protocol v1.7): the hub pushes the full catalog
-        // (shell + phone) after presets. Grouped by target, Run buttons, admin
-        // (can_enroll) gets ＋ New action + Edit. Legacy presets render ONLY
-        // when the catalog is empty (old hub / offline fallback).
-        item(key = "actions") {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SectionHeader("Actions", Modifier.weight(1f))
-                    if (canEnroll) {
-                        TextButton(onClick = onNewAction) { Text("＋ New action") }
+        "system" -> {
+            val o = widgetObj(payload)
+            val mem = o?.optDouble("mem_used_pct", -1.0)?.takeIf { it >= 0 }
+            val disk = o?.optDouble("disk_used_pct", -1.0)?.takeIf { it >= 0 }
+            val load = o?.optDouble("load1", -1.0)?.takeIf { it >= 0 }
+            val up = o?.optInt("uptime_s", -1)?.takeIf { it >= 0 }
+            WidgetCard(w) {
+                Text(
+                    if (mem != null) "${fmtPct(mem)} MEM" else "—",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Text(
+                    listOfNotNull(
+                        disk?.let { "disk ${fmtPct(it)}" },
+                        load?.let { String.format(Locale.US, "load %.1f", it) }
+                    ).joinToString(" · ").ifBlank { "rig telemetry unavailable" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    up?.let { "up ${fmtUptime(it)}" } ?: "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        "pm2" -> {
+            val o = widgetObj(payload)
+            WidgetCard(w) {
+                if (o == null) {
+                    Text("—", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "pm2 unavailable",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        "${o.optInt("online")}/${o.optInt("total")} UP",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    val names = o.optJSONArray("names")
+                    val preview = ArrayList<String>()
+                    if (names != null) {
+                        for (i in 0 until minOf(names.length(), 3)) preview.add(names.optString(i))
+                    }
+                    val more = if (names != null && names.length() > 3) " +${names.length() - 3}" else ""
+                    Text(
+                        preview.joinToString(", ") + more,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        "docker" -> {
+            val o = widgetObj(payload)
+            WidgetCard(w) {
+                if (o == null) {
+                    Text("—", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "docker unavailable",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        "${o.optInt("running")}/${o.optInt("total")}",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        "containers running",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        "media" -> {
+            val arr = widgetArr(payload)
+            WidgetCard(w) {
+                if (arr == null || arr.length() == 0) {
+                    Text("Nothing playing", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "no device reports media",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    val m = arr.optJSONObject(0)
+                    val playing = m?.optBoolean("playing") == true
+                    val dev = m?.optString("device") ?: ""
+                    Text(
+                        widgetStr(m, "title", "—"),
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        listOfNotNull(
+                            widgetStr(m, "artist", "").takeIf { it.isNotBlank() },
+                            widgetStr(m, "app", "").takeIf { it.isNotBlank() },
+                            dev.takeIf { it.isNotBlank() }
+                        ).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onMediaCmd(dev, "prev") },
+                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                            contentPadding = PaddingValues(4.dp)
+                        ) { Text("⏮") }
+                        OutlinedButton(
+                            onClick = { onMediaCmd(dev, if (playing) "pause" else "play") },
+                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                            contentPadding = PaddingValues(4.dp)
+                        ) { Text(if (playing) "⏸" else "▶") }
+                        OutlinedButton(
+                            onClick = { onMediaCmd(dev, "next") },
+                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                            contentPadding = PaddingValues(4.dp)
+                        ) { Text("⏭") }
+                    }
+                    if (arr.length() > 1) {
+                        Text(
+                            "+${arr.length() - 1} more devices",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
-                SectionCard {
-                    if (actions.isNotEmpty()) {
-                        for ((target, list) in actions.groupBy { it.target }) {
-                            Text(
-                                "target: $target",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            for (a in list) {
-                                val kindLine = if (a.kind == "shell")
-                                    "shell · " + a.spec.optString("run_mode", "supervised")
-                                else
-                                    "phone · " + a.spec.optString("type", "?")
+            }
+        }
+
+        "clip" -> {
+            val o = widgetObj(payload)
+            WidgetCard(w, onClick = onOpenClips) {
+                if (o == null) {
+                    Text("No clips yet", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "the fleet pushes them as devices copy",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    val hasImage = o.optBoolean("has_image")
+                    val text = o.optString("text")
+                    Text(
+                        text.ifBlank { if (hasImage) "🖼 image" else "—" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        (if (o.optBoolean("pinned")) "📌 " else "") +
+                            "${widgetStr(o, "from", "?")} · ${relativeAge(widgetStr(o, "ts", ""))}" +
+                            (if (hasImage) " · image" else ""),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        "notifications" -> {
+            val arr = widgetArr(payload)
+            WidgetCard(w, onClick = onOpenNotifs) {
+                if (arr == null || arr.length() == 0) {
+                    Text("No notifications", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "mirrored notifications land here",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    for (i in 0 until minOf(arr.length(), 3)) {
+                        val n = arr.optJSONObject(i) ?: continue
+                        Text(
+                            widgetStr(n, "title", widgetStr(n, "app", "notification")),
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${widgetStr(n, "app", "?")} · ${widgetStr(n, "from", "?")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (arr.length() > 3) {
+                        Text(
+                            "+${arr.length() - 3} more",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        else -> WidgetCard(w) {
+            Text("Unknown widget", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+// --- widget manager (admin only): reorder, toggle, remove, add from catalog ---
+@Composable
+private fun PanelEditorOverlay(
+    widgets: List<Widgets.Widget>?,
+    types: List<Widgets.Type>,
+    msg: String?,
+    onBack: () -> Unit,
+    onMove: (Widgets.Widget, Int) -> Unit,
+    onToggle: (Widgets.Widget) -> Unit,
+    onRemove: (Widgets.Widget) -> Unit,
+    onAdd: (String) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextButton(onClick = onBack) { Text("◂ Back") }
+                Text(
+                    "Edit panel",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            msg?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item(key = "hdr-widgets") { SectionHeader("Widgets") }
+                val list = widgets
+                when {
+                    list == null -> item(key = "w-loading") { LoadingRow("loading…") }
+                    list.isEmpty() -> item(key = "w-empty") { EmptyRow("No widgets yet.") }
+                    else -> for (w in list) {
+                        item(key = "w-${w.id}") {
+                            SectionCard {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
-                                    OutlinedButton(
-                                        onClick = { onRunAction(a) },
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                        colors = if (a.destructive) ButtonDefaults.outlinedButtonColors(
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            w.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${w.type} · ${w.size} · ${if (w.enabled) "on" else "off"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { onMove(w, -1) },
+                                        contentPadding = PaddingValues(4.dp),
+                                        modifier = Modifier.heightIn(min = 40.dp)
+                                    ) { Text("↑") }
+                                    TextButton(
+                                        onClick = { onMove(w, 1) },
+                                        contentPadding = PaddingValues(4.dp),
+                                        modifier = Modifier.heightIn(min = 40.dp)
+                                    ) { Text("↓") }
+                                    TextButton(
+                                        onClick = { onToggle(w) },
+                                        contentPadding = PaddingValues(4.dp),
+                                        modifier = Modifier.heightIn(min = 40.dp)
+                                    ) { Text(if (w.enabled) "Off" else "On") }
+                                    TextButton(
+                                        onClick = { onRemove(w) },
+                                        contentPadding = PaddingValues(4.dp),
+                                        modifier = Modifier.heightIn(min = 40.dp),
+                                        colors = ButtonDefaults.textButtonColors(
                                             contentColor = MaterialTheme.colorScheme.error
-                                        ) else ButtonDefaults.outlinedButtonColors()
-                                    ) {
-                                        Column {
-                                            Text((if (a.destructive) "⚠ " else "") + a.label)
-                                            Text(
-                                                kindLine,
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
-                                        }
-                                    }
-                                    if (canEnroll) {
-                                        TextButton(onClick = { onEditAction(a) }) { Text("Edit") }
-                                    }
+                                        )
+                                    ) { Text("✕") }
                                 }
                             }
                         }
-                    } else if (presets.isEmpty()) {
-                        EmptyRow("No actions yet — the hub pushes the catalog after connect.")
-                    } else {
-                        // Legacy fallback (pre-v1.7 hub): preset shell commands.
-                        for (p in presets) {
-                            OutlinedButton(
-                                onClick = {
-                                    if (p.destructive && ConfigStore.hasLocalPin(ctx)) {
-                                        onPinFor(p)
-                                    } else if (!onSendCmdUp(p)) {
-                                        Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        buzz()
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                colors = if (p.destructive) ButtonDefaults.outlinedButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error
-                                ) else ButtonDefaults.outlinedButtonColors()
+                    }
+                }
+                item(key = "hdr-add") { SectionHeader("Add widget") }
+                for (t in types) {
+                    item(key = "t-${t.type}") {
+                        SectionCard {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(if (p.destructive) "⚠ ${p.label}" else p.label)
+                                Column(Modifier.weight(1f)) {
+                                    Text(t.name, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        t.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { onAdd(t.type) },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) { Text("＋ Add") }
                             }
                         }
-                    }
-                    actionsMsg?.let {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    upResult?.let {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.fillMaxWidth()
-                        )
                     }
                 }
             }

@@ -9,7 +9,9 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync,
-         createReadStream, createWriteStream, readdirSync, statSync } from 'node:fs';
+         createReadStream, createWriteStream, readdirSync, statSync,
+         statfsSync } from 'node:fs';
+import os from 'node:os';
 import zlib from 'node:zlib';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -231,6 +233,74 @@ function migrate012() {
   if (!clipCols.has('image_b64')) db.exec('ALTER TABLE clip_history ADD COLUMN image_b64 TEXT');
 }
 migrate012();
+
+// Task 3.6 (v0.19.0): control-panel widgets — a hub-side widget registry and
+// per-device grid layout (see migrations/013-widgets.sql). The panel is
+// cloud-first: the phone renders cards, the hub computes every payload in
+// GET /widgets/data (5s cache). Seed page 0 with the nine built-in widgets
+// ONCE (a config flag guards it so admin edits/deletes survive restarts).
+const WIDGET_TYPES = [
+  { type: 'connection', name: 'Connection', size: 'md',
+    description: 'Hub link status, device id and app version', default_config: {} },
+  { type: 'actions', name: 'Actions', size: 'wide',
+    description: 'Quick-run buttons from the actions catalog', default_config: {} },
+  { type: 'fleet', name: 'Fleet', size: 'md',
+    description: 'Online devices with battery and app version', default_config: {} },
+  { type: 'system', name: 'System', size: 'md',
+    description: 'Rig uptime, memory, disk and load', default_config: {} },
+  { type: 'pm2', name: 'PM2', size: 'md',
+    description: 'PM2 process summary (online / total)', default_config: {} },
+  { type: 'docker', name: 'Docker', size: 'sm',
+    description: 'Running vs total containers', default_config: {} },
+  { type: 'media', name: 'Now playing', size: 'wide',
+    description: 'Now-playing per device with transport controls', default_config: {} },
+  { type: 'clip', name: 'Clipboard', size: 'wide',
+    description: 'Latest clip from the shared history', default_config: {} },
+  { type: 'notifications', name: 'Notifications', size: 'wide',
+    description: 'The last five mirrored notifications', default_config: {} },
+];
+const WIDGET_TYPE_MAP = new Map(WIDGET_TYPES.map(t => [t.type, t]));
+const WIDGET_SIZES = new Set(['sm', 'md', 'wide']);
+
+function migrate013() {
+  db.exec(`CREATE TABLE IF NOT EXISTS widgets (
+    id          TEXT PRIMARY KEY,
+    type        TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    config      TEXT NOT NULL DEFAULT '{}',
+    page        INTEGER NOT NULL DEFAULT 0,
+    position    INTEGER NOT NULL DEFAULT 0,
+    size        TEXT NOT NULL DEFAULT 'md',
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL)`);
+  if (db.prepare('SELECT 1 FROM config WHERE key = ?').get('widgets_seeded_v013')) return;
+  const seeds = [
+    ['connection', 'Connection', 'md'],
+    ['actions', 'Actions', 'wide'],
+    ['fleet', 'Fleet', 'md'],
+    ['system', 'System', 'md'],
+    ['pm2', 'PM2', 'md'],
+    ['docker', 'Docker', 'sm'],
+    ['media', 'Now playing', 'wide'],
+    ['clip', 'Clipboard', 'wide'],
+    ['notifications', 'Notifications', 'wide'],
+  ];
+  const ins = db.prepare(`INSERT OR IGNORE INTO widgets
+    (id, type, title, config, page, position, size, enabled, created_at)
+    VALUES (?, ?, ?, ?, 0, ?, ?, 1, ?)`);
+  const ts = new Date().toISOString();
+  const tx = db.transaction(() => {
+    seeds.forEach(([type, title, size], i) => {
+      const def = WIDGET_TYPE_MAP.get(type);
+      ins.run(type, type, title, JSON.stringify(def?.default_config || {}), i, size, ts);
+    });
+    db.prepare('INSERT INTO config (key, value) VALUES (?, ?)')
+      .run('widgets_seeded_v013', ts);
+  });
+  tx();
+  console.log('[mastermind] widgets seeded: 9 page-0 defaults');
+}
+migrate013();
 
 // Folder root for every share (created at boot above; gitignored).
 const SHARES_ROOT = join(ROOT, 'data', 'shares');
@@ -1757,6 +1827,269 @@ app.delete('/actions/:id', { preHandler: [deviceAuth, requireEnroller] }, async 
   db.prepare('DELETE FROM actions WHERE id = ?').run(req.params.id);
   app.log.info({ by: req.device, action: req.params.id }, 'action deleted');
   return { ok: true, id: req.params.id };
+});
+
+// --- Task 3.6 (v0.19.0): control-panel widgets -------------------------------
+// Layout rows live in the `widgets` table (migration 013); the payloads are
+// computed here, hub-side, on demand and cached ~5s. GET is any-device; ALL
+// writes require can_enroll (same gate as /actions and /trust). The type must
+// be in the registry, size ∈ sm|md|wide, config must be a JSON object.
+function widgetRow(r) {
+  let config = {};
+  try { config = JSON.parse(r.config || '{}'); } catch { config = {}; }
+  return {
+    id: r.id, type: r.type, title: r.title, config,
+    page: r.page, position: r.position, size: r.size,
+    enabled: r.enabled === 1, created_at: r.created_at,
+  };
+}
+const listWidgets = db.prepare('SELECT * FROM widgets ORDER BY page, position, id');
+const getWidgetStmt = db.prepare('SELECT * FROM widgets WHERE id = ?');
+const isPlainObject = v => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function providerActions() {
+  return listActions.all().filter(a => a.enabled === 1)
+    .map(a => ({ id: a.id, label: a.label, kind: a.kind, target: a.target,
+      destructive: a.destructive === 1 }));
+}
+
+function providerFleet() {
+  return db.prepare('SELECT id, online, capabilities, app_version FROM devices ORDER BY id').all()
+    .map(d => {
+      const s = devState.get(d.id);
+      let caps = [];
+      try { caps = d.capabilities ? JSON.parse(d.capabilities) : []; } catch { caps = []; }
+      const out = { id: d.id, online: d.online === 1, app_version: d.app_version ?? null, caps };
+      if (s && s.battery !== null && s.battery !== undefined) out.battery = s.battery;
+      if (s && s.charging !== null && s.charging !== undefined) out.charging = s.charging;
+      return out;
+    });
+}
+
+function providerSystem() {
+  const memTotal = os.totalmem();
+  const memFree = os.freemem();
+  const memUsedPct = memTotal > 0 ? Math.round((1 - memFree / memTotal) * 1000) / 10 : 0;
+  let diskUsedPct = null, diskFree = null;
+  try {
+    const st = statfsSync(ROOT);
+    const total = st.blocks * st.bsize;
+    const free = st.bavail * st.bsize;
+    diskFree = free;
+    diskUsedPct = total > 0 ? Math.round((1 - free / total) * 1000) / 10 : null;
+  } catch { /* statfs unavailable — leave nulls */ }
+  return {
+    uptime_s: Math.round(os.uptime()),
+    mem_used_pct: memUsedPct,
+    mem_total: memTotal,
+    disk_used_pct: diskUsedPct,
+    disk_free: diskFree,
+    load1: Math.round(os.loadavg()[0] * 100) / 100,
+  };
+}
+
+// execFile wrapper that resolves null on any failure (missing binary, timeout)
+// — pm2/docker widgets render "unavailable" instead of failing the endpoint.
+function execFileSafe(cmd, args) {
+  return new Promise(res => execFile(cmd, args,
+    { timeout: 4_000, maxBuffer: 4 * 1024 * 1024 },
+    (err, stdout) => res(err ? null : stdout)));
+}
+
+async function providerPm2() {
+  const out = await execFileSafe('pm2', ['jlist']);
+  if (!out) return null;
+  try {
+    const arr = JSON.parse(out);
+    if (!Array.isArray(arr)) return null;
+    return {
+      online: arr.filter(p => p?.pm2_env?.status === 'online').length,
+      total: arr.length,
+      names: arr.map(p => p?.name).filter(n => typeof n === 'string'),
+    };
+  } catch { return null; }
+}
+
+async function providerDocker() {
+  const [run, all] = await Promise.all([
+    execFileSafe('docker', ['ps', '-q']),
+    execFileSafe('docker', ['ps', '-aq']),
+  ]);
+  if (run === null || all === null) return null;
+  const count = s => s.split('\n').map(x => x.trim()).filter(Boolean).length;
+  return { running: count(run), total: count(all) };
+}
+
+function providerMedia() {
+  return [...mediaState.entries()].map(([device, m]) => ({
+    device, app: m.app, title: m.title, artist: m.artist, playing: m.playing,
+  }));
+}
+
+function providerClip() {
+  const r = db.prepare(`SELECT id, from_device, text, image_mime, pinned, created_at
+    FROM clip_history ORDER BY created_at DESC, rowid DESC LIMIT 1`).get();
+  if (!r) return null;
+  return {
+    id: r.id, text: (r.text || '').slice(0, 200), from: r.from_device,
+    ts: r.created_at, has_image: !!r.image_mime, pinned: r.pinned === 1,
+  };
+}
+
+function providerNotifications() {
+  return db.prepare(`SELECT app, title, text, ts, from_device FROM notifications
+    ORDER BY ts DESC, rowid DESC LIMIT 5`).all()
+    .map(n => ({ app: n.app, title: n.title, text: n.text, ts: n.ts, from: n.from_device }));
+}
+
+// ~5s cache for the non-connection providers. connection is per requesting
+// device (live socket) and computed on every call — it is just a map lookup.
+const widgetsDataCache = { at: 0, data: null };
+function invalidateWidgetData() { widgetsDataCache.at = 0; }
+
+async function computeWidgetData(device) {
+  const now = Date.now();
+  if (!widgetsDataCache.data || now - widgetsDataCache.at > 5_000) {
+    const [pm2, docker] = await Promise.all([providerPm2(), providerDocker()]);
+    widgetsDataCache.data = {
+      actions: providerActions(),
+      fleet: providerFleet(),
+      system: providerSystem(),
+      pm2,
+      docker,
+      media: providerMedia(),
+      clip: providerClip(),
+      notifications: providerNotifications(),
+    };
+    widgetsDataCache.at = now;
+  }
+  const devRow = db.prepare('SELECT app_version FROM devices WHERE id = ?').get(device);
+  const connection = {
+    online: sockets.has(device),
+    device,
+    app_version: devRow?.app_version ?? null,
+    hub: 'mind.kranium.me',
+  };
+  const data = {};
+  for (const w of db.prepare('SELECT id, type FROM widgets ORDER BY page, position, id').all()) {
+    data[w.id] = w.type === 'connection' ? connection
+      : (Object.prototype.hasOwnProperty.call(widgetsDataCache.data, w.type)
+        ? widgetsDataCache.data[w.type] : null);
+  }
+  return { ts: widgetsDataCache.at, data };
+}
+
+app.get('/widgets', { preHandler: deviceAuth }, async () => ({
+  types: WIDGET_TYPES,
+  widgets: listWidgets.all().map(widgetRow),
+}));
+
+// Static path registered before the :id routes (Fastify ranks static first
+// regardless; kept adjacent for readability).
+app.get('/widgets/data', { preHandler: deviceAuth }, async (req) =>
+  computeWidgetData(req.device));
+
+app.post('/widgets', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const b = req.body || {};
+  const def = WIDGET_TYPE_MAP.get(b.type);
+  if (!def) return reply.code(400).send({ error: `unknown widget type: ${String(b.type)}` });
+  const title = b.title === undefined
+    ? def.name
+    : (typeof b.title === 'string' ? b.title.trim() : '');
+  if (!title || title.length > 80) {
+    return reply.code(400).send({ error: 'title must be a string (1..80 chars)' });
+  }
+  const size = b.size === undefined ? def.size : b.size;
+  if (!WIDGET_SIZES.has(size)) {
+    return reply.code(400).send({ error: "size must be 'sm', 'md' or 'wide'" });
+  }
+  const config = b.config === undefined ? def.default_config : b.config;
+  if (!isPlainObject(config)) {
+    return reply.code(400).send({ error: 'config must be a JSON object' });
+  }
+  const page = b.page === undefined ? 0 : b.page;
+  if (!Number.isInteger(page) || page < 0 || page > 99) {
+    return reply.code(400).send({ error: 'page must be an integer 0..99' });
+  }
+  const base = slugifyActionId(title) || b.type;
+  let id = base;
+  for (let n = 2; getWidgetStmt.get(id) && n < 100; n++) id = `${base}-${n}`;
+  if (getWidgetStmt.get(id)) {
+    return reply.code(409).send({ error: `could not allocate a unique id for '${title}'` });
+  }
+  const pos = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS p FROM widgets WHERE page = ?')
+    .get(page).p;
+  db.prepare(`INSERT INTO widgets
+    (id, type, title, config, page, position, size, enabled, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`)
+    .run(id, b.type, title, JSON.stringify(config), page, pos, size, nowIso());
+  invalidateWidgetData();
+  app.log.info({ by: req.device, widget: id, type: b.type }, 'widget created');
+  return reply.code(201).send({ ok: true, widget: widgetRow(getWidgetStmt.get(id)) });
+});
+
+app.patch('/widgets/:id', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const row = getWidgetStmt.get(req.params.id);
+  if (!row) return reply.code(404).send({ error: 'unknown widget' });
+  const b = req.body || {};
+  const title = b.title !== undefined
+    ? (typeof b.title === 'string' ? b.title.trim() : '')
+    : row.title;
+  if (!title || title.length > 80) {
+    return reply.code(400).send({ error: 'title must be a string (1..80 chars)' });
+  }
+  const size = b.size !== undefined ? b.size : row.size;
+  if (!WIDGET_SIZES.has(size)) {
+    return reply.code(400).send({ error: "size must be 'sm', 'md' or 'wide'" });
+  }
+  let configStr = row.config;
+  if (b.config !== undefined) {
+    if (!isPlainObject(b.config)) {
+      return reply.code(400).send({ error: 'config must be a JSON object' });
+    }
+    configStr = JSON.stringify(b.config);
+  }
+  const enabled = b.enabled !== undefined
+    ? (b.enabled === true ? 1 : 0) : row.enabled;
+  db.prepare('UPDATE widgets SET title = ?, config = ?, size = ?, enabled = ? WHERE id = ?')
+    .run(title, configStr, size, enabled, req.params.id);
+  invalidateWidgetData();
+  app.log.info({ by: req.device, widget: req.params.id }, 'widget updated');
+  return { ok: true, widget: widgetRow(getWidgetStmt.get(req.params.id)) };
+});
+
+app.delete('/widgets/:id', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const row = getWidgetStmt.get(req.params.id);
+  if (!row) return reply.code(404).send({ error: 'unknown widget' });
+  db.prepare('DELETE FROM widgets WHERE id = ?').run(req.params.id);
+  invalidateWidgetData();
+  app.log.info({ by: req.device, widget: req.params.id }, 'widget deleted');
+  return { ok: true, id: req.params.id };
+});
+
+app.post('/widgets/reorder', { preHandler: [deviceAuth, requireEnroller] }, async (req, reply) => {
+  const b = req.body || {};
+  if (!Array.isArray(b.order) || b.order.some(x => typeof x !== 'string')) {
+    return reply.code(400).send({ error: 'order must be an array of widget ids' });
+  }
+  if (new Set(b.order).size !== b.order.length) {
+    return reply.code(400).send({ error: 'order contains duplicate widget ids' });
+  }
+  const known = listWidgets.all().map(w => w.id);
+  const knownSet = new Set(known);
+  const unknown = b.order.filter(id => !knownSet.has(id));
+  if (unknown.length) {
+    return reply.code(400).send({ error: `unknown widget id: ${unknown[0]}` });
+  }
+  // Listed ids take the front in the given order; any omitted ids follow in
+  // their current order so a partial reorder never drops a widget's slot.
+  const full = [...b.order, ...known.filter(id => !b.order.includes(id))];
+  const upd = db.prepare('UPDATE widgets SET position = ? WHERE id = ?');
+  const tx = db.transaction(() => { full.forEach((id, i) => upd.run(i, id)); });
+  tx();
+  invalidateWidgetData();
+  app.log.info({ by: req.device, count: full.length }, 'widgets reordered');
+  return { ok: true, widgets: listWidgets.all().map(widgetRow) };
 });
 
 // --- Task 2.0a: trust admin endpoints ---------------------------------------

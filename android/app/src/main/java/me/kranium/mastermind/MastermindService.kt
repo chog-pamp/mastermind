@@ -653,6 +653,27 @@ class MastermindService : Service() {
         }
     }
 
+    // v0.19.0 (Task 3.6): send a media_cmd transport request to a target
+    // device (the PANEL media widget's ⏮ ⏸ ⏭). Same frame the desktop sends;
+    // the hub checks cmd_acl and relays media_cmd_evt, the ack lands in
+    // lastMediaAck. Returns false when there is no live session.
+    fun sendMediaCmd(target: String, action: String): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            ws.send(
+                JSONObject()
+                    .put("type", "media_cmd")
+                    .put("id", randomId())
+                    .put("target", target)
+                    .put("action", action)
+                    .toString()
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     // v0.17.0: ack a media_cmd_evt after firing (or failing to fire) the
     // stored transport PendingIntent.
     fun sendMediaAck(id: String, ok: Boolean, error: String? = null): Boolean {
