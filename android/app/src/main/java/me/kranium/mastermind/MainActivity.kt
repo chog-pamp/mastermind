@@ -601,6 +601,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
     var notifAccessOn by remember { mutableStateOf(NotifListener.isEnabled(ctx)) }
     var notifs by remember { mutableStateOf<List<Notifs.Notif>?>(null) }
     var notifPush by remember { mutableStateOf(MastermindService.recentNotifications) }
+    var approvals by remember { mutableStateOf(MastermindService.pendingApprovals) }
     var showNotifs by remember { mutableStateOf(false) }
     var notifMsg by remember { mutableStateOf<String?>(null) }
     fun refreshNotifs() {
@@ -947,6 +948,7 @@ fun ConfigScreen(incomingUri: Uri? = null) {
             // without waiting for a service event.
             MastermindService.refreshCaps(ctx)
             notifPush = MastermindService.recentNotifications
+            approvals = MastermindService.pendingApprovals
             if (tick % 15 == 0) refreshFleet()
             tick++
             delay(1000)
@@ -1366,20 +1368,42 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                                 "Single-use, valid 15 min. Scan from the new device's 'Join via QR'.",
                                 style = MaterialTheme.typography.bodySmall
                             )
-                            OutlinedButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                onClick = {
-                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
-                                        as ClipboardManager
-                                    cm.setPrimaryClip(
-                                        ClipData.newPlainText("Mastermind enroll bundle", qr)
-                                    )
-                                    Enroll.toast(
-                                        ctx,
-                                        "Bundle copied - paste into a file on the desktop"
-                                    )
-                                }
-                            ) { Text("Copy bundle") }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = {
+                                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+                                            as ClipboardManager
+                                        cm.setPrimaryClip(
+                                            ClipData.newPlainText("Mastermind enroll bundle", qr)
+                                        )
+                                        Enroll.toast(
+                                            ctx,
+                                            "Bundle copied - paste into a file on the desktop"
+                                        )
+                                    }
+                                ) { Text("Copy bundle") }
+                                OutlinedButton(
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = {
+                                        try {
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_SUBJECT, "Mastermind enrollment bundle")
+                                                putExtra(Intent.EXTRA_TEXT, qr)
+                                            }
+                                            ctx.startActivity(
+                                                Intent.createChooser(send, "Share enrollment bundle")
+                                            )
+                                        } catch (e: Exception) {
+                                            Enroll.toast(ctx, "share failed: ${e.message}")
+                                        }
+                                    }
+                                ) { Text("Share bundle") }
+                            }
                         }
                         enrollMsg?.let {
                             Text(it, style = MaterialTheme.typography.bodySmall)
@@ -1428,6 +1452,26 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                             label = { Text("MM1.… bundle") },
                             modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedButton(
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            onClick = {
+                                try {
+                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+                                        as ClipboardManager
+                                    val clip = cm.primaryClip
+                                    val pasted = if (clip != null && clip.itemCount > 0)
+                                        clip.getItemAt(0).coerceToText(ctx).toString() else ""
+                                    if (pasted.isNotBlank()) {
+                                        joinText = pasted.trim()
+                                        joinMsg = null
+                                    } else {
+                                        joinMsg = "clipboard is empty"
+                                    }
+                                } catch (e: Exception) {
+                                    joinMsg = "paste failed: ${e.message}"
+                                }
+                            }
+                        ) { Text("Paste from clipboard") }
                         if (joinBusy) LoadingRow("joining…")
                         joinMsg?.let {
                             Text(it, style = MaterialTheme.typography.bodySmall)
@@ -1465,6 +1509,19 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                     TextButton(onClick = { showJoin = false }) { Text("Cancel") }
                 }
             )
+        }
+
+        // Task 3.8 — AI-agent approval overlay on PANEL. The service queues
+        // requests; the oldest is shown here. High risk: 60 s countdown with
+        // auto-deny and a second tap to confirm Allow.
+        if (selectedTab == NavTab.PANEL) {
+            approvals.firstOrNull()?.let { req ->
+                ApprovalOverlay(req = req, queued = approvals.size) { decision ->
+                    val sent = MastermindService.instance
+                        ?.sendApprovalDecision(req.id, decision) == true
+                    if (!sent) Toast.makeText(ctx, "not connected", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         // Task 2.0a — PIN prompt for a destructive preset tap. The PIN is
@@ -2756,6 +2813,106 @@ private fun WidgetBody(
 }
 
 // --- widget manager (admin only): reorder, toggle, remove, add from catalog ---
+// --- Task 3.8: AI-agent approval overlay -------------------------------------
+// Shown over PANEL while an agent request is pending. Low risk: Allow / Deny /
+// Always allow. High risk: red banner + 60 s countdown (auto-deny at 0) and
+// Allow needs a second tap ("Confirm"). Multiple requests queue in the service.
+@Composable
+private fun ApprovalOverlay(
+    req: ApprovalReq,
+    queued: Int,
+    onDecide: (String) -> Unit,
+) {
+    val high = req.risk == "high"
+    var armed by remember(req.id) { mutableStateOf(false) }
+    var remaining by remember(req.id) { mutableStateOf(60) }
+    LaunchedEffect(req.id) {
+        if (!high) return@LaunchedEffect
+        while (remaining > 0) {
+            delay(1000)
+            remaining -= 1
+        }
+        onDecide("deny") // countdown expired — fail closed
+    }
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color(0xCC000000)).padding(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    if (queued > 1) "AI APPROVAL · ${queued - 1} QUEUED" else "AI APPROVAL",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                    fontStyle = FontStyle.Italic
+                )
+                if (high) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "HIGH RISK — auto-deny in ${remaining}s",
+                            modifier = Modifier.padding(10.dp),
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Text(req.project, style = MaterialTheme.typography.titleMedium)
+                Text(req.tool, style = MaterialTheme.typography.titleSmall)
+                if (req.detail.isNotBlank()) {
+                    Text(
+                        req.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState())
+                    )
+                }
+                Text(
+                    "${req.source} · awaiting your decision",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onDecide("deny") },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) { Text("Deny") }
+                    Button(
+                        onClick = {
+                            if (high && !armed) armed = true else onDecide("allow")
+                        },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) { Text(if (high && armed) "Confirm" else "Allow") }
+                }
+                if (high) {
+                    Text(
+                        if (armed) "Tap Confirm to allow this high-risk action."
+                        else "High-risk Allow requires a second tap.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = { onDecide("always") },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                ) { Text("Always allow") }
+            }
+        }
+    }
+}
+
 @Composable
 private fun PanelEditorOverlay(
     widgets: List<Widgets.Widget>?,
@@ -2767,6 +2924,8 @@ private fun PanelEditorOverlay(
     onRemove: (Widgets.Widget) -> Unit,
     onAdd: (String) -> Unit,
 ) {
+    // Task 3.8: filter the add-widget catalog by name/description/requires.
+    var filter by remember { mutableStateOf("") }
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background
@@ -2852,7 +3011,25 @@ private fun PanelEditorOverlay(
                     }
                 }
                 item(key = "hdr-add") { SectionHeader("Add widget") }
-                for (t in types) {
+                item(key = "add-filter") {
+                    OutlinedTextField(
+                        value = filter,
+                        onValueChange = { filter = it },
+                        label = { Text("Filter widgets") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                val q = filter.trim().lowercase()
+                val shown = if (q.isEmpty()) types else types.filter { t ->
+                    t.name.lowercase().contains(q) || t.type.lowercase().contains(q) ||
+                        t.description.lowercase().contains(q) ||
+                        t.requires.lowercase().contains(q)
+                }
+                if (shown.isEmpty()) {
+                    item(key = "t-none") { EmptyRow("No widget matches \"${filter.trim()}\".") }
+                }
+                for (t in shown) {
                     item(key = "t-${t.type}") {
                         SectionCard {
                             Row(
@@ -2866,6 +3043,13 @@ private fun PanelEditorOverlay(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (t.requires.isNotBlank()) {
+                                        Text(
+                                            t.requires,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
                                 TextButton(
                                     onClick = { onAdd(t.type) },

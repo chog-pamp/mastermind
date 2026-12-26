@@ -628,3 +628,89 @@ Payloads:
 - Widget manager: PANEL ⋮ → Edit panel (admin / `can_enroll` only) — list with
   up/down reorder, enable toggle, remove, and add from the type catalog;
   every change is server-persisted through the REST endpoints above.
+
+## v1.14 (additive — Task 3.8: AI-agent approvals + widget `requires` hints)
+
+Backward compatible. Three new WS frame types (`approval_req` hub → device,
+`approval_resp` device → hub, `approval_done` hub → device) and one new REST
+surface. The frame order HARD RULE is unchanged: `hello_ok` → `presets` →
+`actions` → `clip`; pending approval requests are replayed AFTER the clip
+catch-up (and after the media_state catch-up), so old clients that ignore
+unknown frames keep working.
+
+### Table (migration 014)
+
+`approvals(id TEXT PK, source TEXT, project TEXT, tool TEXT, detail TEXT
+DEFAULT '', risk TEXT CHECK (risk IN ('low','high')) DEFAULT 'low', created
+TEXT, decision TEXT CHECK (decision IN ('allow','deny','always')) NULL,
+decided_at TEXT)`. `created`/`decided_at` are ISO-8601 UTC; `decision` is
+NULL while pending. Pending rows older than 15 min are auto-denied by a
+60 s sweeper (the hook's own long-poll gives up at 90 s).
+
+### Agent token
+
+At boot the hub reads/creates `data/approval-token`: 32 random bytes as 64
+hex chars, `chmod 600`. This bearer is SEPARATE from `MIND_TOKEN` and is the
+only credential accepted on the agent-side routes below (device mTLS headers
+are ignored there; missing/wrong bearer → `401`).
+
+### REST
+
+Agent side (bearer = `Authorization: Bearer <data/approval-token>`):
+
+- `POST /approvals` `{source, project, tool, detail, risk?}` → `201 {id}`.
+  `source` 1..64, `project` 1..128, `tool` 1..128, `detail` 0..4000 chars;
+  `risk` defaults to `low`, must be `low` or `high`. Inserts a pending row and
+  broadcasts `approval_req` to every online device. Invalid body → `400`.
+- `GET /approvals/:id` (no `wait`) → `{decision}` (`null` while pending).
+  Unknown id → `404`.
+- `GET /approvals/:id?wait=1` → long-poll, resolves as soon as a device
+  decides: `{decision: 'allow'|'deny'|'always'}`, or after ≤90 s
+  `{decision: null, timeout: true}`.
+
+Device side (`deviceAuth` — mTLS CN via Caddy, local tests use
+`x-mind-proxy` + `x-client-cn`):
+
+- `GET /approvals?pending=1` → `{approvals:[{id, source, project, tool,
+  detail, risk, created, decision, decided_at}]}` — pending rows, oldest
+  first. Without `pending=1` returns the 50 newest rows (any decision).
+- `POST /approvals/:id/decide` `{decision: allow|deny|always}` → `{ok, id,
+  decision}` — REST alternative to the WS frame. Unknown id → `404`, already
+  decided → `409`, bad decision → `400`.
+
+### WS frames
+
+- Hub → device `approval_req`: `{type, id, source, project, tool, detail,
+  risk, ts}` (`ts` = epoch ms). Sent to all online devices on creation and
+  replayed (oldest first) on every hello after the clip catch-up.
+- Device → hub `approval_resp`: `{type, id, decision}` with `decision` in
+  `allow|deny|always`. Unknown id → `error {code:'unknown_approval'}`;
+  already decided → `error {code:'already_decided'}`; bad decision →
+  `error {code:'bad_approval'}`. The socket stays open.
+- Hub → all devices `approval_done`: `{type, id, decision}` — broadcast on
+  every decision (WS or REST). Devices drop the request from their queue.
+
+### Widget catalog (`GET /widgets` → `types`)
+
+Each registry entry now also carries `requires` (short text ≤80 chars, e.g.
+`"needs hub on the rig"`, `"phone source must be sharing"`), shown in the
+PanelEditor add-list; the editor gained a filter field matching name / type /
+description / requires.
+
+### Android (v0.21.0, versionCode 24)
+
+- Enrolled-identity fix: `CertAuth.pkcs8EcKey` parses the RFC 5915
+  ECPrivateKey SEQUENCE inside the PKCS#8 OCTET STRING (openssl `genpkey`
+  output) and SEC1 `BEGIN EC PRIVATE KEY`; raw 32-byte scalars still work.
+  This was the cause of every unused enrollment since 12-23.
+- Enroll dialog: "Share bundle" (`ACTION_SEND`) next to "Copy bundle".
+  Join dialog: "Paste from clipboard" button (camera QR scan is not in this
+  release — paste + share only).
+- Approvals: `MastermindService` queues `approval_req` frames, posts a
+  high-importance system notification, answers with `approval_resp`, and
+  drops entries on `approval_done`. PANEL overlay shows project / tool /
+  detail / source: low risk → Allow, Deny, Always allow; high risk → red
+  banner + 60 s countdown (auto-deny at 0) and Allow needs a second tap
+  (Confirm). Multiple requests queue.
+- PanelEditor add-list shows each type's `requires` hint and has a filter
+  field.

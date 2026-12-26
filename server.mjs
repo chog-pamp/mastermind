@@ -10,7 +10,7 @@ import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import { execFile } from 'node:child_process';
 import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync,
          createReadStream, createWriteStream, readdirSync, statSync,
-         statfsSync } from 'node:fs';
+         statfsSync, chmodSync } from 'node:fs';
 import os from 'node:os';
 import zlib from 'node:zlib';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -241,28 +241,39 @@ migrate012();
 // ONCE (a config flag guards it so admin edits/deletes survive restarts).
 const WIDGET_TYPES = [
   { type: 'connection', name: 'Connection', size: 'md',
-    description: 'Hub link status, device id and app version', default_config: {} },
+    description: 'Hub link status, device id and app version',
+    requires: 'works on this device only', default_config: {} },
   { type: 'actions', name: 'Actions', size: 'wide',
-    description: 'Quick-run buttons from the actions catalog', default_config: {} },
+    description: 'Quick-run buttons from the actions catalog',
+    requires: 'needs hub on the rig', default_config: {} },
   { type: 'fleet', name: 'Fleet', size: 'md',
-    description: 'Online devices with battery and app version', default_config: {} },
+    description: 'Online devices with battery and app version',
+    requires: 'needs other devices online', default_config: {} },
   { type: 'system', name: 'System', size: 'md',
-    description: 'Rig uptime, memory, disk and load', default_config: {} },
+    description: 'Rig uptime, memory, disk and load',
+    requires: 'needs hub on the rig', default_config: {} },
   { type: 'pm2', name: 'PM2', size: 'md',
-    description: 'PM2 process summary (online / total)', default_config: {} },
+    description: 'PM2 process summary (online / total)',
+    requires: 'needs pm2 on the rig', default_config: {} },
   { type: 'docker', name: 'Docker', size: 'sm',
-    description: 'Running vs total containers', default_config: {} },
+    description: 'Running vs total containers',
+    requires: 'needs docker on the rig', default_config: {} },
   { type: 'media', name: 'Now playing', size: 'wide',
-    description: 'Now-playing per device with transport controls', default_config: {} },
+    description: 'Now-playing per device with transport controls',
+    requires: 'phone source must be sharing', default_config: {} },
   { type: 'clip', name: 'Clipboard', size: 'wide',
-    description: 'Latest clip from the shared history', default_config: {} },
+    description: 'Latest clip from the shared history',
+    requires: 'needs hub clipboard history', default_config: {} },
   { type: 'notifications', name: 'Notifications', size: 'wide',
-    description: 'The last five mirrored notifications', default_config: {} },
+    description: 'The last five mirrored notifications',
+    requires: 'needs notification mirror on source', default_config: {} },
   // Task 3.7 (v0.20.0): PhoneBox-look additions.
   { type: 'processes', name: 'Processes', size: 'wide',
-    description: 'Top processes by CPU with memory (ps)', default_config: {} },
+    description: 'Top processes by CPU with memory (ps)',
+    requires: 'needs hub on the rig', default_config: {} },
   { type: 'clock', name: 'Clock', size: 'md',
-    description: 'Local time and date (rendered on the device)', default_config: {} },
+    description: 'Local time and date (rendered on the device)',
+    requires: 'works offline', default_config: {} },
 ];
 const WIDGET_TYPE_MAP = new Map(WIDGET_TYPES.map(t => [t.type, t]));
 const WIDGET_SIZES = new Set(['sm', 'md', 'wide']);
@@ -330,6 +341,24 @@ function seedWidgets020() {
   console.log('[mastermind] widgets seeded: processes + clock (if absent)');
 }
 seedWidgets020();
+
+// Task 3.8 (v0.21.0): AI-agent approval requests (PhoneBox "smart stuff").
+// One row per permission prompt; decision stays NULL while pending. The
+// bearer token for agent-side calls lives in data/approval-token (32-byte
+// hex, chmod 600, created at boot if absent).
+function migrate014() {
+  db.exec(`CREATE TABLE IF NOT EXISTS approvals (
+    id         TEXT PRIMARY KEY,
+    source     TEXT NOT NULL,
+    project    TEXT NOT NULL,
+    tool       TEXT NOT NULL,
+    detail     TEXT NOT NULL DEFAULT '',
+    risk       TEXT NOT NULL DEFAULT 'low' CHECK (risk IN ('low','high')),
+    created    TEXT NOT NULL,
+    decision   TEXT CHECK (decision IN ('allow','deny','always')),
+    decided_at TEXT)`);
+}
+migrate014();
 
 // Folder root for every share (created at boot above; gitignored).
 const SHARES_ROOT = join(ROOT, 'data', 'shares');
@@ -632,6 +661,91 @@ function sendError(ws, code, message) {
   sendFrame(ws, { type: 'error', code, message });
 }
 
+// --- Task 3.8 (v0.21.0): AI-agent approval requests --------------------------
+// Agents (Claude Code hooks etc.) POST /approvals with a bearer token read
+// from data/approval-token; the phone sees the request over WS and answers
+// with approval_resp. The agent long-polls GET /approvals/:id?wait=1.
+const APPROVAL_TOKEN_PATH = join(ROOT, 'data', 'approval-token');
+function loadApprovalToken() {
+  try {
+    const existing = readFileSync(APPROVAL_TOKEN_PATH, 'utf8').trim();
+    if (/^[0-9a-f]{64}$/.test(existing)) {
+      chmodSync(APPROVAL_TOKEN_PATH, 0o600);
+      return existing;
+    }
+  } catch { /* missing → create below */ }
+  const token = randomBytes(32).toString('hex'); // 32 bytes = 64 hex chars
+  writeFileSync(APPROVAL_TOKEN_PATH, token + '\n', { mode: 0o600 });
+  chmodSync(APPROVAL_TOKEN_PATH, 0o600);
+  console.log('[mastermind] approval token created (data/approval-token)');
+  return token;
+}
+const APPROVAL_TOKEN = loadApprovalToken();
+
+// Constant-time comparison; the agent bearer is SEPARATE from MIND_TOKEN.
+function verifyApprovalBearer(request) {
+  const auth = request.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+  if (token.length !== APPROVAL_TOKEN.length) return false;
+  return timingSafeEqual(Buffer.from(token), Buffer.from(APPROVAL_TOKEN));
+}
+const approvalAgentAuth = async (request, reply) => {
+  if (!verifyApprovalBearer(request)) {
+    return reply.code(401).send({ error: 'approval bearer token required' });
+  }
+};
+
+const APPROVAL_DECISIONS = new Set(['allow', 'deny', 'always']);
+const APPROVAL_RISKS = new Set(['low', 'high']);
+const APPROVAL_WAIT_MS = 90_000;
+const approvalWaiters = new Map(); // approval id -> Set<settle(decision)>
+
+function approvalRow(r) {
+  return {
+    id: r.id, source: r.source, project: r.project, tool: r.tool, detail: r.detail,
+    risk: r.risk, created: r.created, decision: r.decision ?? null,
+    decided_at: r.decided_at ?? null,
+  };
+}
+
+function broadcastFrame(frame) {
+  const raw = JSON.stringify(frame);
+  for (const ws of sockets.values()) {
+    if (ws.readyState === WebSocket.OPEN) ws.send(raw);
+  }
+}
+
+// Record a decision exactly once; resolve long-poll waiters and broadcast
+// approval_done to every online device (the decider included — its overlay
+// closes from the same frame).
+function resolveApproval(id, decision) {
+  const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(id);
+  if (!row) return { error: 'unknown_approval' };
+  if (row.decision) return { error: 'already_decided', row };
+  db.prepare('UPDATE approvals SET decision = ?, decided_at = ? WHERE id = ?')
+    .run(decision, nowIso(), id);
+  const updated = db.prepare('SELECT * FROM approvals WHERE id = ?').get(id);
+  const waiters = approvalWaiters.get(id);
+  if (waiters) {
+    approvalWaiters.delete(id);
+    for (const settle of waiters) settle(updated.decision);
+  }
+  broadcastFrame({ type: 'approval_done', id, decision });
+  app.log.info({ approval: id, decision, source: row.source, project: row.project,
+    tool: row.tool }, 'approval decided');
+  return { row: updated };
+}
+
+// Pending requests older than 15 min are auto-denied so a dead agent never
+// leaves an overlay queued forever. The hook's own long-poll times out at 90s.
+setInterval(() => {
+  const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  for (const r of db.prepare(
+    'SELECT id FROM approvals WHERE decision IS NULL AND created < ?').all(cutoff)) {
+    resolveApproval(r.id, 'deny');
+  }
+}, 60_000).unref();
+
 // Task 2.1 — phone→computer preset commands. The phone NEVER sends shell:
 // it names a preset from presets.json (committed allowlist) and the hub
 // resolves name → command and dispatches to the target device as a normal
@@ -872,6 +986,17 @@ function onConnection(ws, cnDevice) {
       for (const [mdev, m] of mediaState) {
         if (mdev === deviceId) continue;
         sendFrame(ws, { type: 'media_state', from: mdev, ...m });
+      }
+      // v1.14 (Task 3.8): replay pending AI-agent approval requests AFTER the
+      // clip catch-up — the hello_ok → presets → actions → clip order is
+      // untouched. A reconnecting phone rebuilds its approval queue.
+      for (const a of db.prepare(
+        'SELECT * FROM approvals WHERE decision IS NULL ORDER BY created ASC').all()) {
+        sendFrame(ws, {
+          type: 'approval_req', id: a.id, source: a.source, project: a.project,
+          tool: a.tool, detail: a.detail, risk: a.risk,
+          ts: Date.parse(a.created) || Date.now(),
+        });
       }
       // v1.10 (Task 3.3): a subscriber may still be watching this device from
       // before it (re)connected — re-arm the capture. Post-handshake push, so
@@ -1269,6 +1394,23 @@ function onConnection(ws, cnDevice) {
         const ts = Number.isInteger(msg.ts) && msg.ts > 0 ? msg.ts : Date.now();
         const frame = JSON.stringify({ type: 'screen_frame', from: deviceId, jpeg, w, h, ts });
         for (const sub of subs.values()) screenPush(sub, frame);
+        return;
+      }
+      case 'approval_resp': {
+        // v1.14 (Task 3.8): a phone answered an approval request.
+        const id = typeof msg.id === 'string' ? msg.id : '';
+        if (!id) return sendError(ws, 'bad_approval', 'approval_resp requires id:string');
+        if (!APPROVAL_DECISIONS.has(msg.decision)) {
+          return sendError(ws, 'bad_approval',
+            "decision must be 'allow', 'deny' or 'always'");
+        }
+        const r = resolveApproval(id, msg.decision);
+        if (r.error === 'unknown_approval') {
+          return sendError(ws, 'unknown_approval', `unknown approval: ${id}`);
+        }
+        if (r.error === 'already_decided') {
+          return sendError(ws, 'already_decided', `approval ${id} was already decided`);
+        }
         return;
       }
       case 'hb_ok': // reserved: server → client heartbeat ack, ignore from clients
@@ -2158,6 +2300,87 @@ app.post('/widgets/reorder', { preHandler: [deviceAuth, requireEnroller] }, asyn
   invalidateWidgetData();
   app.log.info({ by: req.device, count: full.length }, 'widgets reordered');
   return { ok: true, widgets: listWidgets.all().map(widgetRow) };
+});
+
+// --- Task 3.8 (v0.21.0): AI-agent approval REST ------------------------------
+// Agent side: POST /approvals + GET /approvals/:id?wait=1, gated by the
+// data/approval-token bearer (SEPARATE from MIND_TOKEN and from device mTLS).
+// Device side: GET /approvals?pending=1 + POST /approvals/:id/decide, gated by
+// deviceAuth (cert CN) — the same identity that answers over WS.
+app.post('/approvals', { preHandler: approvalAgentAuth }, async (req, reply) => {
+  const b = req.body || {};
+  const limits = { source: 64, project: 128, tool: 128, detail: 4000 };
+  const vals = {};
+  for (const [k, max] of Object.entries(limits)) {
+    const v = b[k];
+    if (typeof v !== 'string' || v.length > max) {
+      return reply.code(400).send({ error: `${k} must be a string (0..${max} chars)` });
+    }
+    if (k !== 'detail' && v.trim().length === 0) {
+      return reply.code(400).send({ error: `${k} must not be empty` });
+    }
+    vals[k] = v;
+  }
+  const risk = b.risk === undefined ? 'low' : b.risk;
+  if (!APPROVAL_RISKS.has(risk)) {
+    return reply.code(400).send({ error: "risk must be 'low' or 'high'" });
+  }
+  const id = randomUUID();
+  const created = nowIso();
+  db.prepare(`INSERT INTO approvals (id, source, project, tool, detail, risk, created)
+              VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, vals.source, vals.project, vals.tool, vals.detail, risk, created);
+  broadcastFrame({
+    type: 'approval_req', id, source: vals.source, project: vals.project,
+    tool: vals.tool, detail: vals.detail, risk, ts: Date.now(),
+  });
+  app.log.info({ approval: id, source: vals.source, project: vals.project,
+    tool: vals.tool, risk }, 'approval requested');
+  return reply.code(201).send({ id });
+});
+
+app.get('/approvals', { preHandler: deviceAuth }, async (req) => {
+  const rows = req.query.pending === '1'
+    ? db.prepare('SELECT * FROM approvals WHERE decision IS NULL ORDER BY created ASC').all()
+    : db.prepare('SELECT * FROM approvals ORDER BY created DESC LIMIT 50').all();
+  return { approvals: rows.map(approvalRow) };
+});
+
+app.get('/approvals/:id', { preHandler: approvalAgentAuth }, async (req, reply) => {
+  const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(req.params.id);
+  if (!row) return reply.code(404).send({ error: 'unknown approval' });
+  if (row.decision) return { decision: row.decision };
+  if (req.query.wait !== '1') return { decision: null };
+  // Long-poll: resolve the moment the phone decides, or after 90 s.
+  const decision = await new Promise(resolve => {
+    let set = approvalWaiters.get(row.id);
+    if (!set) { set = new Set(); approvalWaiters.set(row.id, set); }
+    const settle = d => { clearTimeout(timer); resolve(d); };
+    const timer = setTimeout(() => {
+      set.delete(settle);
+      if (set.size === 0) approvalWaiters.delete(row.id);
+      resolve(null);
+    }, APPROVAL_WAIT_MS);
+    set.add(settle);
+    const cur = db.prepare('SELECT decision FROM approvals WHERE id = ?').get(row.id);
+    if (cur?.decision) { set.delete(settle); clearTimeout(timer); resolve(cur.decision); }
+  });
+  return decision ? { decision } : { decision: null, timeout: true };
+});
+
+app.post('/approvals/:id/decide', { preHandler: deviceAuth }, async (req, reply) => {
+  const { decision } = req.body || {};
+  if (!APPROVAL_DECISIONS.has(decision)) {
+    return reply.code(400).send({ error: "decision must be 'allow', 'deny' or 'always'" });
+  }
+  const r = resolveApproval(req.params.id, decision);
+  if (r.error === 'unknown_approval') {
+    return reply.code(404).send({ error: 'unknown approval' });
+  }
+  if (r.error === 'already_decided') {
+    return reply.code(409).send({ error: 'approval already decided' });
+  }
+  return { ok: true, id: req.params.id, decision };
 });
 
 // --- Task 2.0a: trust admin endpoints ---------------------------------------

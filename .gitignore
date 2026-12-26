@@ -1,6 +1,8 @@
 node_modules/
 data/*.db
 data/*.db-*
+# Task 3.8 — agent bearer token (generated at boot, chmod 600)
+data/approval-token
 # Task 2.0b — share folders live under data/shares/ (device content, never git)
 data/shares/
 .env

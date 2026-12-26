@@ -79,6 +79,17 @@ data class FleetNotif(
     val ts: Long,
 )
 
+// Task 3.8 (v1.14) — an AI-agent permission prompt awaiting a decision.
+data class ApprovalReq(
+    val id: String,
+    val source: String,
+    val project: String,
+    val tool: String,
+    val detail: String,
+    val risk: String,
+    val ts: Long,
+)
+
 // Mastermind Android client (Task 1.4b) — foreground service speaking the
 // Mastermind WS protocol v1 (docs/PROTOCOL.md), same cycle as the Rust
 // reference client (client/src/main.rs):
@@ -103,6 +114,7 @@ class MastermindService : Service() {
 
     companion object {
         const val CHANNEL_ID = "mastermind"
+        const val APPROVAL_CHANNEL_ID = "approvals"
         const val NOTIF_ID = 1
         const val UPDATE_CHECK_INTERVAL_MS = 6L * 60 * 60 * 1000
         const val HELLO_TIMEOUT_MS = 5_000L
@@ -178,6 +190,10 @@ class MastermindService : Service() {
         // Task 3.1 (v1.8): notifications mirrored by OTHER devices, newest
         // first — the HOME bell sheet merges these with GET /notifications.
         @Volatile var recentNotifications: List<FleetNotif> = emptyList()
+
+        // Task 3.8: pending AI-agent approval prompts, oldest first — the
+        // PANEL overlay shows the first; multiple requests queue.
+        @Volatile var pendingApprovals: List<ApprovalReq> = emptyList()
 
         // Task 2.2 (v1.5 echo-loop guard): sha-256 16-hex prefixes of the last
         // clip RECEIVED/APPLIED from the fleet and the last clip PUSHED by us.
@@ -528,6 +544,36 @@ class MastermindService : Service() {
                             ackScope.launch { actionNotify(payload, nid) }
                         }
                     }
+                    "approval_req" -> {
+                        // v1.14 (Task 3.8): an AI agent asks for permission.
+                        // Queue it (multiple requests wait their turn), show a
+                        // system notification, and let the PANEL overlay answer.
+                        val id = frame.optString("id")
+                        if (id.isNotEmpty()) {
+                            val req = ApprovalReq(
+                                id = id,
+                                source = frame.optString("source"),
+                                project = frame.optString("project"),
+                                tool = frame.optString("tool"),
+                                detail = frame.optString("detail"),
+                                risk = frame.optString("risk", "low"),
+                                ts = frame.optLong("ts", System.currentTimeMillis()),
+                            )
+                            if (pendingApprovals.none { it.id == id }) {
+                                pendingApprovals = pendingApprovals + req
+                                notifyApproval(req)
+                            }
+                        }
+                    }
+                    "approval_done" -> {
+                        // Another device (or the REST fallback) decided; drop
+                        // it from the local queue and clear its notification.
+                        val id = frame.optString("id")
+                        if (id.isNotEmpty()) {
+                            pendingApprovals = pendingApprovals.filterNot { it.id == id }
+                            cancelApprovalNotif(id)
+                        }
+                    }
                 }
             }
             return true
@@ -576,6 +622,25 @@ class MastermindService : Service() {
                 .put("action", actionId)
             if (!pin.isNullOrBlank()) frame.put("pin", pin)
             ws.send(frame.toString())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // Task 3.8 (v1.14): answer an AI-agent approval request over the live
+    // socket. Drops it from the local queue optimistically so the overlay
+    // advances at once; the hub's approval_done broadcast is idempotent.
+    fun sendApprovalDecision(id: String, decision: String): Boolean {
+        val ws = activeWs ?: return false
+        return try {
+            ws.send(JSONObject()
+                .put("type", "approval_resp")
+                .put("id", id)
+                .put("decision", decision)
+                .toString())
+            pendingApprovals = pendingApprovals.filterNot { it.id == id }
+            cancelApprovalNotif(id)
             true
         } catch (_: Exception) {
             false
@@ -999,6 +1064,55 @@ class MastermindService : Service() {
     }
 
     // --- native actions (v0.2.0) -------------------------------------------------
+
+    // Task 3.8: system notification for a new approval request. A separate
+    // HIGH-importance channel so it heads-up even while the service channel
+    // is LOW; tapping opens the app (the PANEL overlay is the decision UI).
+    private fun approvalNotifId(id: String): Int =
+        NOTIFY_ID_BASE + (id.hashCode().let { if (it == Int.MIN_VALUE) 0 else kotlin.math.abs(it) } % NOTIFY_ID_RANGE)
+
+    private fun notifyApproval(req: ApprovalReq) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        APPROVAL_CHANNEL_ID,
+                        "AI approvals",
+                        NotificationManager.IMPORTANCE_HIGH
+                    )
+                )
+            }
+            val tap = PendingIntent.getActivity(
+                this, 0,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val title = if (req.risk == "high") "⚠ High-risk approval: ${req.project}"
+                else "Approval needed: ${req.project}"
+            val text = listOf(req.tool, req.detail).filter { it.isNotBlank() }.joinToString(" — ").take(500)
+            nm.notify(
+                approvalNotifId(req.id),
+                NotificationCompat.Builder(this, APPROVAL_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_launcher)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setContentIntent(tap)
+                    .setAutoCancel(true)
+                    .build()
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelApprovalNotif(id: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(approvalNotifId(id))
+        } catch (_: Exception) {
+        }
+    }
 
     // notify {title, text} → post on the app's existing channel; separate
     // notification id derived from the command id so commands don't overwrite

@@ -14,8 +14,8 @@ android {
         applicationId = "me.kranium.mastermind"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "0.20.0"
+        versionCode = 24
+        versionName = "0.21.0"
     }
 
     signingConfigs {
@@ -67,4 +67,6 @@ dependencies {
     // Task 1.5 — QR display/scan rendering (zxing core only; no camera lib —
     // the join path is paste-first this release, camera scan is a TODO).
     implementation("com.google.zxing:core:3.5.3")
+    // Task 3.8 — JVM unit tests for the enrolled-identity key parser.
+    testImplementation("junit:junit:4.13.2")
 }

@@ -75,15 +75,21 @@ async function main() {
     types.every(t => typeof t.name === 'string' && t.name.length > 0 &&
       typeof t.description === 'string' && typeof t.size === 'string' &&
       t.default_config && typeof t.default_config === 'object'));
+  // Task 3.8 (v0.21.0): every catalog entry carries a short `requires` hint
+  // shown in the PanelEditor add-list.
+  check('registry entries have requires hint (non-empty short text)',
+    types.length > 0 && types.every(t => typeof t.requires === 'string' &&
+      t.requires.length > 0 && t.requires.length <= 80),
+    { requires: types.map(t => ({ type: t.type, requires: t.requires })) });
   check('page-0 seeds: all eleven present, ordered, enabled',
     TYPE_NAMES.every(t => full.some(w => w.type === t)) &&
     full.every(w => w.page === 0 && w.enabled === true) &&
     full.map(w => w.position).every((p, i, a) => i === 0 || p >= a[i - 1]),
     { ids: fullIds, addedForTest: createdIds });
   check('seed sizes: wide for actions/media/clip/notifications',
-    ['actions', 'media', 'clip', 'notifications'].every(id =>
-      full.find(w => w.id === id)?.size === 'wide') &&
-    full.find(w => w.id === 'docker')?.size === 'sm');
+    ['actions', 'media', 'clip', 'notifications'].every(t =>
+      full.find(w => w.type === t)?.size === 'wide') &&
+    full.find(w => w.type === 'docker')?.size === 'sm');
 
   // 2) unauth → 403
   const noAuth = await rest('rig', 'GET', '/widgets', undefined, { noAuth: true });
@@ -159,7 +165,10 @@ async function main() {
   check('data has an entry for every widget id (incl. new)',
     [...fullIds, testId].every(id => Object.prototype.hasOwnProperty.call(d, id)));
 
-  const conn = d.connection;
+  // The live layout may have renamed widget ids (leo edits from the phone), so
+  // provider payloads are looked up by TYPE, not by the seed id.
+  const idOfType = t => full.find(w => w.type === t)?.id;
+  const conn = d[idOfType('connection')];
   check('connection: online/device/app_version/hub', conn &&
     typeof conn.online === 'boolean' && conn.device === 'rig' &&
     'app_version' in conn && typeof conn.hub === 'string', { conn });
@@ -194,10 +203,11 @@ async function main() {
       docker.running >= 0 && docker.total >= docker.running),
     { docker });
 
-  check('media: array of {device,app,title,artist,playing}', Array.isArray(d.media) &&
-    d.media.every(m => typeof m.device === 'string' && typeof m.app === 'string' &&
+  const media = d[idOfType('media')];
+  check('media: array of {device,app,title,artist,playing}', Array.isArray(media) &&
+    media.every(m => typeof m.device === 'string' && typeof m.app === 'string' &&
       typeof m.title === 'string' && typeof m.artist === 'string' &&
-      typeof m.playing === 'boolean'), { media: d.media });
+      typeof m.playing === 'boolean'), { media });
 
   const clip = d.clip;
   check('clip: null or {text,from,ts,has_image,pinned}', clip === null ||

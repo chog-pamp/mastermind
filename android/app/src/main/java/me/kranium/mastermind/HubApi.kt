@@ -313,6 +313,7 @@ object Widgets {
         val description: String,
         val size: String,
         val defaultConfig: JSONObject,
+        val requires: String = "",
     )
 
     data class Widget(
@@ -370,6 +371,7 @@ object Widgets {
                     description = t.optString("description"),
                     size = t.optString("size", "md"),
                     defaultConfig = t.optJSONObject("default_config") ?: JSONObject(),
+                    requires = t.optString("requires", ""),
                 )
             )
         }

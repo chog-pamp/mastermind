@@ -190,46 +190,83 @@ object CertAuth {
         fun value(t: Triple<Int, Int, Int>): ByteArray = d.sliceArray(t.second until t.second + t.third)
     }
 
+    private val EC_PUBLIC_KEY_OID = byteArrayOf(
+        0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x02, 0x01)
+    private val PRIME256V1_OID = byteArrayOf(
+        0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x03, 0x01, 0x07)
+
+    private fun ecParams() = AlgorithmParameters.getInstance("EC").apply {
+        init(java.security.spec.ECGenParameterSpec("secp256r1"))
+    }.getParameterSpec(java.security.spec.ECParameterSpec::class.java)
+
     /**
-     * Parse an UNENCRYPTED PKCS8 "BEGIN PRIVATE KEY" EC key (what the hub
-     * issues). Structure: SEQ { INTEGER 0, SEQ { OID id-ecPublicKey, OID
-     * prime256v1 }, OCTETSTRING d, [1] BITSTRING pub }. Only prime256v1 is
-     * accepted — the curve the Mastermind CA fleet uses.
+     * Read the 32-byte scalar `d` out of an RFC 5915 ECPrivateKey SEQUENCE:
+     * SEQ { INTEGER 1, OCTET STRING d, [0] params, [1] pubkey }.
+     */
+    private fun scalarFromEcPrivateKey(der: ByteArray): ByteArray {
+        val outer = Der(der)
+        val top = outer.next()
+        require(top.first == 0x30) { "ECPrivateKey is not a SEQUENCE" }
+        val inner = Der(der, top.second)
+        val ver = inner.next()
+        require(ver.first == 0x02) { "ECPrivateKey missing version" }
+        val key = inner.next()
+        require(key.first == 0x04) { "ECPrivateKey missing privateKey OCTET STRING" }
+        val d = inner.value(key)
+        require(d.size == 32) { "unexpected EC scalar length ${d.size}" }
+        return d
+    }
+
+    /**
+     * Parse an UNENCRYPTED EC private key — PKCS#8 "BEGIN PRIVATE KEY" (what
+     * `openssl genpkey` emits) or SEC1 "BEGIN EC PRIVATE KEY". Only prime256v1
+     * is accepted — the curve the Mastermind CA fleet uses.
+     *
+     * PKCS#8 (RFC 5958): SEQ { INTEGER 0, SEQ { OID id-ecPublicKey, OID
+     * prime256v1 }, OCTET STRING privateKey }. `openssl genpkey` puts a full
+     * RFC 5915 ECPrivateKey SEQUENCE inside that OCTET STRING (INTEGER 1,
+     * OCTET STRING d, [0] params, [1] pubkey) — NOT the raw scalar. Older
+     * emitters may put the raw 32-byte scalar there; both are accepted.
      */
     fun pkcs8EcKey(pem: String): PrivateKey {
         val b64 = pem.lineSequence().filter { !it.startsWith("-----") }.joinToString("")
         val der = Base64.getMimeDecoder().decode(b64)
-        val outer = Der(der)
-        val top = outer.next()
-        require(top.first == 0x30) { "not a PKCS8 SEQUENCE" }
-        val inner = Der(der, top.second)
-        val ver = inner.next()
-        require(ver.first == 0x02) { "not a PKCS8 key" }
-        val alg = inner.next()
-        require(alg.first == 0x30) { "missing AlgorithmIdentifier" }
-        val algDer = Der(der, alg.second)
-        val oid = algDer.next()
-        require(oid.first == 0x06) { "missing algorithm OID" }
-        require(der.sliceArray(oid.second until oid.second + oid.third)
-            .contentEquals(
-                byteArrayOf(0x2A.toByte(), 0x86.toByte(), 0x48.toByte(), 0xCE.toByte(), 0x3D.toByte(), 0x02.toByte(), 0x01.toByte())
-            )) {
-            "not an EC key"
+        val d: ByteArray
+        if (pem.contains("BEGIN EC PRIVATE KEY")) {
+            // SEC1: the whole file is the ECPrivateKey SEQUENCE.
+            d = scalarFromEcPrivateKey(der)
+        } else {
+            val outer = Der(der)
+            val top = outer.next()
+            require(top.first == 0x30) { "not a PKCS8 SEQUENCE" }
+            val inner = Der(der, top.second)
+            val ver = inner.next()
+            require(ver.first == 0x02) { "not a PKCS8 key" }
+            val alg = inner.next()
+            require(alg.first == 0x30) { "missing AlgorithmIdentifier" }
+            val algDer = Der(der, alg.second)
+            val oid = algDer.next()
+            require(oid.first == 0x06) { "missing algorithm OID" }
+            require(der.sliceArray(oid.second until oid.second + oid.third)
+                .contentEquals(EC_PUBLIC_KEY_OID)) {
+                "not an EC key"
+            }
+            val curve = algDer.next()
+            require(curve.first == 0x06 && der.sliceArray(curve.second until curve.second + curve.third)
+                .contentEquals(PRIME256V1_OID)) {
+                "only prime256v1 supported"
+            }
+            val keyOct = inner.next()
+            require(keyOct.first == 0x04) { "missing private key octet string" }
+            val octets = inner.value(keyOct)
+            d = if (octets.size == 32) {
+                octets // raw scalar (pre-genpkey emitter)
+            } else {
+                scalarFromEcPrivateKey(octets)
+            }
         }
-        val curve = algDer.next()
-        require(curve.first == 0x06 && der.sliceArray(curve.second until curve.second + curve.third)
-            .contentEquals(
-                byteArrayOf(0x2A.toByte(), 0x86.toByte(), 0x48.toByte(), 0xCE.toByte(), 0x3D.toByte(), 0x03.toByte(), 0x01.toByte(), 0x07.toByte())
-            )) {
-            "only prime256v1 supported"
-        }
-        val keyOct = inner.next()
-        require(keyOct.first == 0x04) { "missing private key octet string" }
-        val d = inner.value(keyOct)
         require(d.size == 32) { "unexpected EC scalar length ${d.size}" }
-        val params = AlgorithmParameters.getInstance("EC").apply {
-            init(java.security.spec.ECGenParameterSpec("secp256r1"))
-        }.getParameterSpec(java.security.spec.ECParameterSpec::class.java)
-        return KeyFactory.getInstance("EC").generatePrivate(ECPrivateKeySpec(BigInteger(1, d), params))
+        return KeyFactory.getInstance("EC")
+            .generatePrivate(ECPrivateKeySpec(BigInteger(1, d), ecParams()))
     }
 }
