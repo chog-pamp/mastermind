@@ -641,3 +641,28 @@ Fix:
 
 ## Release
 - v0.21.0 (versionCode 24), Android + hub. Tests: approvals-test.mjs (create, token gate 401 without bearer, WS push, resp allow/deny/always, long-poll resolves, pending list, hello replay), widgets-test additions (requires), regressions; enrollment mTLS e2e re-run.
+
+---
+
+# Plan v0.22.0 — Task 3.9 Dashboards: pages, themes, per-widget colour, templates, sparklines
+
+leo: "build dashboards like phonebox or home assistant, colors and actual good design". Builds on v0.19/3.6 widget system (widgets table, /widgets/data, PANEL).
+
+## Hub (migration 015)
+- `pages(id INTEGER PK, name TEXT, icon TEXT, position INTEGER)` — page 0 seeded 'Home'. widgets.page stays an INTEGER index (now meaningful, backed by pages rows).
+- `settings(key TEXT PK, value TEXT)` — theme: `theme` = palette id ('phonebox' | 'amoled' | 'neumorphism' | 'depth').
+- REST (device auth; writes can_enroll): GET /pages; POST /pages {name, icon?}; PATCH /pages/:id {name?, icon?}; DELETE /pages/:id (refuses deleting the last page; widgets on a deleted page move to page 0); GET /settings/theme → {theme}; PUT /settings/theme {theme} (validate id).
+- GET /templates → [{id, name, description, pages:[names], widgets:[{type,title,page,size,config}]}] — 3 templates: 'system' (System monitor: processes wide, system/memory, pm2, docker, clock), 'media' (Media: media, clip, notifications, clock), 'control' (Fleet, actions, fleet, processes). POST /templates/:id/apply {mode:'replace'|'append'} → replace: clears pages/widgets then inserts; append: adds pages after existing. can_enroll-gated. Returns created pages/widgets.
+- /widgets/data: keep a ring buffer (last 30 samples at ~5s) of {mem_used_pct, load1, total_cpu} → include `history: {mem:[..], load:[..]}` in system, `history:{cpu:[..]}` in processes. Widgets accept `config.color` (hex accent, validated ^#[0-9a-fA-F]{6}$) and `config.icon` (short glyph/emoji).
+
+## Android (v0.22.0, versionCode 25)
+- Theme system: 4 palettes applied app-wide (Pb becomes a provided ThemePalette): phonebox (current #0B100E/#161C19/#FF4D8F), amoled (#000000 bg, #0A0A0A cards, #FF4D8F accent), neumorphism (light #E6E9EF bg/cards, dark text #2A2F36, soft dual shadows, blue #3B82F6 accent), depth (deep navy gradient bg #0A1224→#0F1B33, glassy cards, cyan #22D3EE accent). Palette = {bg, card, border, text, muted, accent, cpu, ram, net, disk}. Selected via PUT /settings/theme (Settings → Appearance).
+- Paged panel: HorizontalPager over pages (pages from GET /pages), page dots row above the nav (active = pill + glow, PhoneBox style), swipe + tap dots; page name as eyebrow; editor edits current page (widgets filtered by page), page add/rename/delete in editor.
+- Per-widget colour: config.color tints the widget's eyebrow + bars (falls back to type metric colour); editor has a colour picker (row of preset swatches + none).
+- Sparklines: Compose Canvas line chart (smooth, gradient fill, no axes) in system (mem history) and processes (total cpu history) cards.
+- Templates: editor → "Templates" → list from GET /templates → Apply (replace/append confirm dialog).
+- Design polish: 4pt spacing rhythm, tabular numbers for metrics, consistent 11sp eyebrows / 24-34sp values, hairline borders, card radius 20dp, press ripple, no clipped text (maxLines + ellipsis), empty states per widget.
+
+## Tests
+- test/dashboards-test.mjs (self-cleaning): pages CRUD + last-page guard + delete reassigns widgets; theme GET/PUT + validation; templates list + apply replace/append; /widgets/data history arrays present (numbers); config.color validation on PATCH; regressions (widgets, actions, notify, media-clip, input, phone-control, screen, approvals).
+- Release v0.22.0 (versionCode 25), Android only.
