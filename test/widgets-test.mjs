@@ -52,6 +52,17 @@ async function main() {
   const before = await rest('rig', 'GET', '/widgets');
   const snap = before.json?.widgets || [];
   const snapIds = snap.map(w => w.id);
+  // v0.20.0: the panel layout is leo-editable (widgets can be deleted from the
+  // phone). Ensure every type under test exists for this run; anything we add
+  // here is deleted again in cleanup so the live layout is restored exactly.
+  const createdIds = [];
+  for (const t of TYPE_NAMES) {
+    if (snap.some(w => w.type === t)) continue;
+    const r = await rest('rig', 'POST', '/widgets', { type: t, title: t });
+    if (r.status === 201 && r.json?.widget?.id) createdIds.push(r.json.widget.id);
+  }
+  const full = (await rest('rig', 'GET', '/widgets')).json?.widgets || [];
+  const fullIds = full.map(w => w.id);
 
   // 1) registry + seeds (any device auth)
   check('GET /widgets any-device (huawei)', before.status === 200 &&
@@ -65,14 +76,14 @@ async function main() {
       typeof t.description === 'string' && typeof t.size === 'string' &&
       t.default_config && typeof t.default_config === 'object'));
   check('page-0 seeds: all eleven present, ordered, enabled',
-    TYPE_NAMES.every(t => snap.some(w => w.id === t)) &&
-    snap.every(w => w.page === 0 && w.enabled === true) &&
-    snap.map(w => w.position).every((p, i, a) => i === 0 || p >= a[i - 1]),
-    { ids: snapIds });
+    TYPE_NAMES.every(t => full.some(w => w.type === t)) &&
+    full.every(w => w.page === 0 && w.enabled === true) &&
+    full.map(w => w.position).every((p, i, a) => i === 0 || p >= a[i - 1]),
+    { ids: fullIds, addedForTest: createdIds });
   check('seed sizes: wide for actions/media/clip/notifications',
     ['actions', 'media', 'clip', 'notifications'].every(id =>
-      snap.find(w => w.id === id)?.size === 'wide') &&
-    snap.find(w => w.id === 'docker')?.size === 'sm');
+      full.find(w => w.id === id)?.size === 'wide') &&
+    full.find(w => w.id === 'docker')?.size === 'sm');
 
   // 2) unauth → 403
   const noAuth = await rest('rig', 'GET', '/widgets', undefined, { noAuth: true });
@@ -132,12 +143,12 @@ async function main() {
   check('new widget appears in GET /widgets', (listAfterCreate.json?.widgets || []).some(w => w.id === testId));
 
   // reorder: new widget first, everything else follows in snapshot order
-  const order = [testId, ...snapIds];
+  const order = [testId, ...fullIds];
   const reordered = await rest('rig', 'POST', '/widgets/reorder', { order });
   const afterOrder = reordered.json?.widgets || [];
   check('reorder 200 + new widget at position 0',
     reordered.status === 200 && afterOrder.find(w => w.id === testId)?.position === 0 &&
-    afterOrder.length === snap.length + 1,
+    afterOrder.length === full.length + 1,
     { status: reordered.status, head: afterOrder.slice(0, 3).map(w => [w.id, w.position]) });
 
   // 6) GET /widgets/data — every provider shape
@@ -146,7 +157,7 @@ async function main() {
   check('GET /widgets/data 200 {ts, data}', dataRes.status === 200 &&
     typeof dataRes.json?.ts === 'number' && d && typeof d === 'object', { status: dataRes.status });
   check('data has an entry for every widget id (incl. new)',
-    [...snapIds, testId].every(id => Object.prototype.hasOwnProperty.call(d, id)));
+    [...fullIds, testId].every(id => Object.prototype.hasOwnProperty.call(d, id)));
 
   const conn = d.connection;
   check('connection: online/device/app_version/hub', conn &&
@@ -212,8 +223,8 @@ async function main() {
     proc.items.every((p, i, a) => i === 0 || p.cpu <= a[i - 1].cpu),
     { total_cpu: proc?.total_cpu, count: proc?.items?.length,
       top: proc?.items?.slice(0, 3) });
-  check('clock: seeded, registry entry, data entry null', 
-    snap.some(w => w.type === 'clock') &&
+  check('clock: seeded, registry entry, data entry null',
+    full.some(w => w.type === 'clock') &&
     types.some(t => t.type === 'clock') && d.clock === null,
     { clockData: d.clock });
 
@@ -225,6 +236,7 @@ async function main() {
   // 8) cleanup: delete the test widget, restore seeds exactly
   const del = await rest('rig', 'DELETE', `/widgets/${testId}`);
   check('DELETE enroller 200', del.status === 200, { status: del.status });
+  for (const id of createdIds) await rest('rig', 'DELETE', `/widgets/${id}`);
   for (const w of snap) {
     await rest('rig', 'PATCH', `/widgets/${w.id}`, {
       title: w.title, size: w.size, config: w.config, enabled: w.enabled,
