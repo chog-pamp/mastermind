@@ -616,3 +616,28 @@ leo sent PhoneBox screenshots: wants Mastermind's UI to look like PhoneBox's wid
 ## Tests
 - widgets-test additions: processes provider shape (name/cpu/mem_mb/count, total_cpu), clock type in registry, seeds.
 - Regressions; release v0.20.0 (versionCode 23); Android only.
+
+---
+
+# Plan v0.21.0 — Task 3.8 Enrollment fix + PhoneBox "smart stuff" (approvals)
+
+## A. Enrollment is broken — root cause found
+Hub logs show EVERY enrollment since 12-23 expired unused (galaxy, huawei2, lya, desktop): the new device never reached the hub. Bug: `CertAuth.pkcs8EcKey` expects the PKCS#8 privateKey OCTET STRING to be the raw 32-byte EC scalar, but `openssl genpkey -algorithm EC` emits an inner **ECPrivateKey SEQUENCE** (RFC 5915: INTEGER 1, OCTET STRING d, [0] params, [1] pubkey) → `require(d.size == 32)` throws → `tls()` catches → null → legacy `x-client-cn` path → hub (cert-only) rejects → joining phone never connects. The pixel works only because it uses the CI p12 asset; the Rust enroll works because it parses PEM with openssl.
+
+Fix:
+- `pkcs8EcKey`: parse PKCS#8 properly — after AlgorithmIdentifier, read OCTET STRING, then parse the inner DER: if it is a SEQUENCE → read INTEGER version, OCTET STRING d (32 bytes) → ECPrivateKeySpec; else accept raw 32 bytes. Also accept SEC1 "BEGIN EC PRIVATE KEY".
+- JVM unit test (`android/app/src/test/.../CertAuthKeyTest.kt`) with an openssl-genpkey fixture: parse → sign+verify with the matching public key (proves the key is right).
+- UX: "Share bundle" button (ACTION_SEND) next to Copy bundle in the enroll dialog; "Paste from clipboard" button in the Join dialog; optional camera QR scan in Join (CameraX + zxing-core, CAMERA permission) — do it if it stays clean, otherwise leave paste+share.
+- Verify end-to-end hub-side: issue a real enrollment (rig as enroller), decode bundle, connect over mTLS with the bundle cert (node), hello_ok, enrollment flips used → revoke. Plus Android JVM unit test green.
+
+## B. PhoneBox-style "AI agent approvals" (from GUIDE.md: permission prompts on the phone)
+- Hub (migration 014 `approvals`): id, source, project, tool, detail, risk ('low'|'high'), created, decision ('allow'|'deny'|'always'|NULL), decided_at.
+- Token: hub reads/creates `data/approval-token` (32-byte hex, chmod 600) at boot; bearer token gate for agent-side calls.
+- REST: POST /approvals {source, project, tool, detail, risk?} (bearer) → creates pending, WS `approval_req {id, source, project, tool, detail, risk, ts}` to all online devices, returns {id}; GET /approvals/:id?wait=1 (bearer, long-poll ≤90s) → {decision}; GET /approvals?pending=1 (device auth) → pending list; POST /approvals/:id/decide {decision} (device auth) alternative to WS.
+- WS: `approval_resp {id, decision: allow|deny|always}` from a phone → hub resolves, broadcasts `approval_done {id, decision}`; pending approvals push on hello (after clip catch-up).
+- Android: approval overlay on PANEL — project, tool, detail, risk banner + countdown (60s) for high risk; Allow requires a second tap when risk=high ("Confirm high-risk Allow with a second tap"), Deny, Always allow (allow+remember: sets decision 'always'); system notification for a new request; queue multiple.
+- Hook script `scripts/claude-approval-hook.mjs`: reads Claude Code PreToolUse hook JSON from stdin, POSTs to hub with the token, long-polls, exits 0 (allow) or 2 (deny) — docs/APPROVALS.md with the Claude Code settings.json snippet + note that the hub URL/token come from ~/.config/mastermind or env.
+- Widget catalog hints: WIDGET_TYPES entries gain `requires` (short text, e.g. "needs hub on the rig", "phone source must be sharing"), shown in the PanelEditor add list; add a filter field to the editor list.
+
+## Release
+- v0.21.0 (versionCode 24), Android + hub. Tests: approvals-test.mjs (create, token gate 401 without bearer, WS push, resp allow/deny/always, long-poll resolves, pending list, hello replay), widgets-test additions (requires), regressions; enrollment mTLS e2e re-run.
