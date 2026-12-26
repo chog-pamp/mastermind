@@ -587,3 +587,32 @@ leo: "a control panel with a similar look to phonebox's widget system" — cloud
 
 ## Tests (live)
 - test/widgets-test.mjs: registry + seeds; CRUD + reorder (can_enroll vs 403); data shapes for every provider (system numbers sane, pm2 names, fleet entries, clip/media/notifications from existing tables); auth 403 without proxy; regressions (input/actions/notify/screen/media-clip/phone-control).
+
+---
+
+# Plan v0.20.0 — Task 3.7 PhoneBox-look restyle + processes/clock widgets
+
+leo sent PhoneBox screenshots: wants Mastermind's UI to look like PhoneBox's widget system.
+
+## Design tokens (Android theme, applied app-wide)
+- Background #0B100E (near-black, faint green), card #161C19, hairline border #232B26, radius 20dp, muted text #8B938F, primary text #FFFFFF.
+- Accent hot pink #FF4D8F for eyebrows + progress bars; per-metric accents: teal #3DD6C6 (CPU), green #6EE7A0 (GPU/NET ok), lavender #B79CFF (RAM), amber #FFB454 (NETWORK), pink #FF4D8F (SWAP), pale blue #A9C7FF (DISK).
+- Eyebrow labels: uppercase, bold, italic, letter-spaced 0.1em, small (11sp), accent color.
+- Values: large bold white; sub-lines 12sp muted. Thin pill progress bars 4dp, track #1F2723, rounded.
+- Letter avatars: 32dp circle, saturated pastel color hashed from name, dark letter.
+- Segmented pill toggle (CPU | RAM) style.
+- Bottom nav: pill-shaped bar with active pill glow (page-dot feel).
+
+## Hub (widget registry additions; migration-free: registry constant + seed-if-missing)
+- New type `processes`: provider runs `ps -eo comm,pcpu,pmem,rss --sort=-pcpu` (execFile, top 16) → [{name, cpu, mem_mb, count}] (aggregate same comm: count + summed cpu/mem; also `total_cpu`).
+- New type `clock`: no hub data (client renders local time/date); registry entry only.
+- Seed both if absent (guarded insert by type, don't disturb existing order).
+
+## Android (v0.20.0, versionCode 23)
+- PANEL restyle: top hero = status line (green dot · device/hostname · battery %) + giant thin clock (HH:MM) + date; widgets grid below in PhoneBox style.
+- Renderers restyled: connection (status line), fleet (letter-avatar rows), system → "MEMORY" card (uptime header + RAM/SWAP?/DISK rows with colored bars; skip swap if no data), pm2, docker, media (rounded art placeholder, big white play circle, seek bar, transport row), clip, notifications, actions (pill buttons), processes (2-col card list: avatar, name + ×count, CPU% big right, mem small, pink bar scaled to max; CPU|RAM segmented toggle sorts client-side).
+- App-wide theme colors → the tokens above (nav bar, backgrounds, accents).
+
+## Tests
+- widgets-test additions: processes provider shape (name/cpu/mem_mb/count, total_cpu), clock type in registry, seeds.
+- Regressions; release v0.20.0 (versionCode 23); Android only.
