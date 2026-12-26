@@ -29,6 +29,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -97,12 +99,17 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -167,71 +174,178 @@ private fun connStateOf(status: String): ConnState = when {
 }
 
 // State colors: restrained, readable on both light and dark fallback schemes.
-private val StateOnline = Color(0xFF43A047)
-private val StateReconnecting = Color(0xFFFB8C00)
-private val StateStopped = Color(0xFF9E9E9E)
+private val StateOnline = Color(0xFF6EE7A0)
+private val StateReconnecting = Color(0xFFFFB454)
+private val StateStopped = Color(0xFF8B938F)
+
+// --- Task 3.7 (v0.20.0): PhoneBox-look design tokens -------------------------
+// Applied app-wide: near-black green-tinted bg, #161C19 cards with a hairline
+// #232B26 border, muted #8B938F secondary text, hot pink as the single neon
+// accent, plus per-metric accents for the progress bars.
+private object Pb {
+    val Bg = Color(0xFF0B100E)
+    val Card = Color(0xFF161C19)
+    val Border = Color(0xFF232B26)
+    val Track = Color(0xFF1F2723)
+    val Muted = Color(0xFF8B938F)
+    val Text = Color(0xFFFFFFFF)
+    val Pink = Color(0xFFFF4D8F)
+    val Teal = Color(0xFF3DD6C6)
+    val Green = Color(0xFF6EE7A0)
+    val Lavender = Color(0xFFB79CFF)
+    val Amber = Color(0xFFFFB454)
+    val Blue = Color(0xFFA9C7FF)
+}
 
 private val MastermindDark = darkColorScheme(
-    primary = Color(0xFFB0C4FF),
-    onPrimary = Color(0xFF16264F),
-    primaryContainer = Color(0xFF35477B),
-    onPrimaryContainer = Color(0xFFDBE2FF),
-    secondary = Color(0xFFBFC6DC),
-    onSecondary = Color(0xFF293041),
-    secondaryContainer = Color(0xFF3F4759),
-    onSecondaryContainer = Color(0xFFDBE2F9),
-    tertiary = Color(0xFFE0BBDD),
-    onTertiary = Color(0xFF422748),
-    error = Color(0xFFFFB4AB),
-    onError = Color(0xFF690005),
-    errorContainer = Color(0xFF93000A),
-    onErrorContainer = Color(0xFFFFDAD6),
-    background = Color(0xFF10131A),
-    onBackground = Color(0xFFE1E2E8),
-    surface = Color(0xFF10131A),
-    onSurface = Color(0xFFE1E2E8),
-    surfaceVariant = Color(0xFF42474E),
-    onSurfaceVariant = Color(0xFFC3C6CF),
-    outline = Color(0xFF8D9199),
-    outlineVariant = Color(0xFF42474E)
-)
-
-private val MastermindLight = lightColorScheme(
-    primary = Color(0xFF41599B),
+    primary = Pb.Pink,
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFDBE2FF),
-    onPrimaryContainer = Color(0xFF001945),
-    secondary = Color(0xFF575E71),
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFDBE2F9),
-    onSecondaryContainer = Color(0xFF141B2C),
-    tertiary = Color(0xFF715573),
-    onTertiary = Color(0xFFFFFFFF),
-    error = Color(0xFFBA1A1A),
-    onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFFDAD6),
-    onErrorContainer = Color(0xFF410002),
-    background = Color(0xFFFDFBFF),
-    onBackground = Color(0xFF1A1B20),
-    surface = Color(0xFFFDFBFF),
-    onSurface = Color(0xFF1A1B20),
-    surfaceVariant = Color(0xFFE1E2EC),
-    onSurfaceVariant = Color(0xFF44464F),
-    outline = Color(0xFF75777F),
-    outlineVariant = Color(0xFFC5C6D0)
+    primaryContainer = Color(0xFF3A1F2C),
+    onPrimaryContainer = Color(0xFFFFD9E6),
+    secondary = Pb.Teal,
+    onSecondary = Color(0xFF062B27),
+    secondaryContainer = Pb.Track,
+    onSecondaryContainer = Pb.Text,
+    tertiary = Pb.Lavender,
+    onTertiary = Color(0xFF20123B),
+    error = Color(0xFFFF6B7A),
+    onError = Color(0xFF2B0006),
+    errorContainer = Color(0xFF4A1219),
+    onErrorContainer = Color(0xFFFFDAD6),
+    background = Pb.Bg,
+    onBackground = Pb.Text,
+    surface = Pb.Card,
+    onSurface = Pb.Text,
+    surfaceVariant = Pb.Card,
+    onSurfaceVariant = Pb.Muted,
+    outline = Pb.Border,
+    outlineVariant = Pb.Border
 )
 
 @Composable
 fun MastermindTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val scheme = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            if (dark) dynamicDarkColorScheme(LocalContext.current)
-            else dynamicLightColorScheme(LocalContext.current)
-        dark -> MastermindDark
-        else -> MastermindLight
+    // v0.20.0: the app-wide PhoneBox look always wins over dynamic color /
+    // system light mode — the tokens above are the design.
+    MaterialTheme(colorScheme = MastermindDark, content = content)
+}
+
+// --- Task 3.7 (v0.20.0): PhoneBox primitives ---------------------------------
+// Eyebrow: uppercase bold italic, 11sp, 0.1em tracking, pink by default.
+@Composable
+private fun Eyebrow(text: String, color: Color = Pb.Pink, modifier: Modifier = Modifier) {
+    Text(
+        text.uppercase(Locale.US),
+        modifier = modifier,
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontWeight = FontWeight.Bold,
+            fontStyle = FontStyle.Italic,
+            letterSpacing = 1.1.sp,
+            fontSize = 11.sp
+        ),
+        color = color,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+
+// Thin 4dp pill progress bar on a #1F2723 track.
+@Composable
+private fun PillBar(frac: Float, color: Color, modifier: Modifier = Modifier, height: Dp = 4.dp) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(RoundedCornerShape(999.dp))
+            .background(Pb.Track)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(frac.coerceIn(0f, 1f))
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(999.dp))
+                .background(color)
+        )
     }
-    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+// 32dp letter-avatar circle with a pastel color hashed from the name.
+private val AvatarPalette = listOf(
+    Color(0xFFA8E6CF), Color(0xFFFFD3B6), Color(0xFFB5D6FF), Color(0xFFE0C3FC),
+    Color(0xFFFFF3B0), Color(0xFFB2F7EF), Color(0xFFFFC9DE), Color(0xFFC7F0BD)
+)
+private fun avatarColor(name: String): Color {
+    var h = 0
+    for (c in name) h = (h * 31 + c.code) and 0x7FFFFFFF
+    return AvatarPalette[h % AvatarPalette.size]
+}
+@Composable
+private fun LetterAvatar(name: String, size: Dp = 32.dp) {
+    Box(
+        modifier = Modifier.size(size).clip(CircleShape).background(avatarColor(name)),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            name.trim().take(1).uppercase(Locale.US).ifBlank { "?" },
+            color = Color(0xFF0B100E),
+            fontWeight = FontWeight.Bold,
+            fontSize = (size.value * 0.45f).sp
+        )
+    }
+}
+
+// Segmented pill toggle (CPU | RAM): light active pill on a dark track.
+@Composable
+private fun SegmentedToggle(
+    left: String,
+    right: String,
+    leftSelected: Boolean,
+    onSelect: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Pb.Track)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        for ((label, sel) in listOf(left to leftSelected, right to !leftSelected)) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (sel) Color(0xFFEDF3EF) else Color.Transparent)
+                    .clickable { onSelect(label == left) }
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    label.uppercase(Locale.US),
+                    color = if (sel) Pb.Bg else Pb.Muted,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    letterSpacing = 1.sp
+                )
+            }
+        }
+    }
+}
+
+// Label + right-aligned bold value + thin colored bar (MEMORY rows).
+@Composable
+private fun MetricRow(label: String, value: String, frac: Float, color: Color) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                label.uppercase(Locale.US),
+                fontSize = 11.sp,
+                letterSpacing = 1.sp,
+                color = Pb.Muted,
+                modifier = Modifier.weight(1f)
+            )
+            Text(value, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Pb.Text)
+        }
+        PillBar(frac, color)
+    }
 }
 
 // Pulsing status dot — only the dot animates; pulse = "the hub connection is
@@ -343,28 +457,49 @@ private enum class NavTab(val label: String, val glyph: String) {
 
 @Composable
 private fun BottomPillNav(selected: NavTab, onSelect: (NavTab) -> Unit) {
-    NavigationBar(
+    // v0.20.0: PhoneBox-style pill bar — dark pill, pink-tinted active pill
+    // with a page-dot under the label.
+    Row(
         modifier = Modifier
+            .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(32.dp)),
-        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-        tonalElevation = 0.dp
+            .clip(RoundedCornerShape(999.dp))
+            .background(Pb.Card)
+            .border(1.dp, Pb.Border, RoundedCornerShape(999.dp))
+            .padding(6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
     ) {
         for (t in NavTab.entries) {
-            NavigationBarItem(
-                selected = t == selected,
-                onClick = { onSelect(t) },
-                icon = {
-                    Text(
-                        t.glyph,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = if (t == selected) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                },
-                label = { Text(t.label, style = MaterialTheme.typography.labelSmall) },
-                alwaysShowLabel = true
-            )
+            val sel = t == selected
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (sel) Pb.Pink.copy(alpha = 0.16f) else Color.Transparent)
+                    .clickable { onSelect(t) }
+                    .padding(vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    t.glyph,
+                    fontSize = 16.sp,
+                    color = if (sel) Pb.Pink else Pb.Muted
+                )
+                Text(
+                    t.label,
+                    fontSize = 10.sp,
+                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                    color = if (sel) Pb.Pink else Pb.Muted
+                )
+                Box(
+                    Modifier
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(if (sel) Pb.Pink else Color.Transparent)
+                )
+            }
         }
     }
 }
@@ -873,6 +1008,8 @@ fun ConfigScreen(incomingUri: Uri? = null) {
                         deviceId = deviceId,
                         status = status,
                         conn = conn,
+                        battery = fleet.firstOrNull { it.optString("id") == deviceId }
+                            ?.optInt("battery", -1)?.takeIf { it >= 0 },
                         update = update,
                         actions = actions,
                         upResult = upResult,
@@ -1729,6 +1866,7 @@ private fun PanelPage(
     deviceId: String,
     status: String,
     conn: ConnState,
+    battery: Int?,
     update: UpdateChecker.UpdateInfo?,
     actions: List<ActionInfo>,
     upResult: String?,
@@ -1761,7 +1899,7 @@ private fun PanelPage(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
-                PanelHeader(deviceId, status, conn, canEnroll, onOpenNotifs, onEditPanel)
+                PanelHero(deviceId, conn, battery, canEnroll, onOpenNotifs, onEditPanel)
             }
             update?.let { info ->
                 item(key = "update", span = { GridItemSpan(maxLineSpan) }) {
@@ -1816,82 +1954,94 @@ private fun PanelPage(
 }
 
 @Composable
-private fun PanelHeader(
+private fun PanelHero(
     deviceId: String,
-    status: String,
     conn: ConnState,
+    battery: Int?,
     canEnroll: Boolean,
     onOpenNotifs: () -> Unit,
     onEditPanel: () -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    // v0.20.0 PhoneBox hero: status line (green dot · device · battery %),
+    // giant thin clock with small superscript seconds, date under it.
+    var now by remember { mutableStateOf(java.time.LocalDateTime.now()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            now = java.time.LocalDateTime.now()
+        }
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            StatusDot(
+                color = when (conn) {
+                    ConnState.ONLINE -> Pb.Green
+                    ConnState.CONNECTING -> Pb.Pink
+                    ConnState.RECONNECTING -> Pb.Amber
+                    ConnState.STOPPED -> Pb.Muted
+                },
+                pulsing = conn == ConnState.CONNECTING || conn == ConnState.RECONNECTING
+            )
             Text(
-                "Mastermind",
-                style = MaterialTheme.typography.headlineSmall,
+                deviceId.ifBlank { "not set" },
+                style = MaterialTheme.typography.bodySmall,
+                color = Pb.Text,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            // Notification mirror sheet (bell).
+            if (battery != null) {
+                Text(
+                    "▭ ${battery}%",
+                    fontSize = 12.sp,
+                    color = Pb.Muted
+                )
+            }
             Text(
                 "🔔",
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.clickable(onClick = onOpenNotifs).padding(6.dp)
+                fontSize = 15.sp,
+                modifier = Modifier.clickable(onClick = onOpenNotifs).padding(2.dp)
             )
-            // Widget manager (admin only, can_enroll): ⋮ → Edit panel.
             if (canEnroll) {
                 Text(
                     "⋮",
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.clickable(onClick = onEditPanel).padding(6.dp)
+                    fontSize = 18.sp,
+                    color = Pb.Muted,
+                    modifier = Modifier.clickable(onClick = onEditPanel).padding(2.dp)
                 )
-            }
-            // Live status chip: colored dot + humanized state label.
-            Card(
-                shape = RoundedCornerShape(999.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                )
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    StatusDot(
-                        color = when (conn) {
-                            ConnState.ONLINE -> StateOnline
-                            ConnState.CONNECTING -> MaterialTheme.colorScheme.primary
-                            ConnState.RECONNECTING -> StateReconnecting
-                            ConnState.STOPPED -> StateStopped
-                        },
-                        pulsing = conn == ConnState.CONNECTING || conn == ConnState.RECONNECTING
-                    )
-                    Text(
-                        when (conn) {
-                            ConnState.ONLINE -> "online"
-                            ConnState.CONNECTING -> "connecting"
-                            ConnState.RECONNECTING -> "reconnecting"
-                            ConnState.STOPPED -> "stopped"
-                        },
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
             }
         }
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                String.format(Locale.US, "%02d:%02d", now.hour, now.minute),
+                fontSize = 64.sp,
+                fontWeight = FontWeight.Thin,
+                color = Pb.Text,
+                letterSpacing = (-2).sp,
+                lineHeight = 64.sp
+            )
+            Text(
+                String.format(Locale.US, "%02d", now.second),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Light,
+                color = Pb.Pink,
+                modifier = Modifier.padding(bottom = 12.dp)
+            )
+        }
         Text(
-            "device: ${deviceId.ifBlank { "not set" }}",
+            now.format(java.time.format.DateTimeFormatter.ofPattern("EEEE d MMMM", Locale.US)),
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            status,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            color = Pb.Muted
         )
     }
 }
@@ -1942,21 +2092,17 @@ private fun WidgetCard(
     Card(
         modifier = if (onClick != null) base.clickable(onClick = onClick) else base,
         shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, Pb.Border),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+            containerColor = Pb.Card,
+            contentColor = Pb.Text
         )
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                w.title.uppercase(Locale.US),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Eyebrow(w.title)
             content()
         }
     }
@@ -2009,11 +2155,12 @@ private fun WidgetBody(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    StatusDot(color = if (online) StateOnline else StateStopped, pulsing = false)
+                    StatusDot(color = if (online) Pb.Green else Pb.Muted, pulsing = false)
                     Text(
                         if (online) "ONLINE" else "OFFLINE",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = if (online) StateOnline else MaterialTheme.colorScheme.onSurfaceVariant
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (online) Pb.Text else Pb.Muted
                     )
                 }
                 val dev = widgetStr(o, "device", deviceId.ifBlank { "not set" })
@@ -2021,14 +2168,14 @@ private fun WidgetBody(
                 Text(
                     "$dev · v$app",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = Pb.Muted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     widgetStr(o, "hub", "mind.kranium.me"),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = Pb.Muted
                 )
             }
         }
@@ -2038,33 +2185,42 @@ private fun WidgetBody(
                 Text(
                     "No actions yet",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = Pb.Muted
                 )
             }
             for (a in actions) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    OutlinedButton(
+                    // v0.20.0: pill buttons — dark track, white label; destructive
+                    // gets a pink tint instead of the old outline.
+                    Button(
                         onClick = { onRunAction(a) },
                         modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        colors = if (a.destructive) ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error
-                        ) else ButtonDefaults.outlinedButtonColors()
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        colors = if (a.destructive) ButtonDefaults.buttonColors(
+                            containerColor = Pb.Pink.copy(alpha = 0.18f),
+                            contentColor = Pb.Pink
+                        ) else ButtonDefaults.buttonColors(
+                            containerColor = Pb.Track,
+                            contentColor = Pb.Text
+                        )
                     ) {
                         Text(
                             (if (a.destructive) "⚠ " else "") + a.label,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                     if (canEnroll) {
                         TextButton(
                             onClick = { onEditAction(a) },
                             contentPadding = PaddingValues(4.dp),
-                            modifier = Modifier.heightIn(min = 40.dp)
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = Pb.Muted)
                         ) { Text("✎") }
                     }
                 }
@@ -2072,7 +2228,8 @@ private fun WidgetBody(
             if (canEnroll) {
                 TextButton(
                     onClick = onNewAction,
-                    modifier = Modifier.heightIn(min = 40.dp)
+                    modifier = Modifier.heightIn(min = 40.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = Pb.Pink)
                 ) { Text("＋ New action") }
             }
             actionsMsg?.let {
@@ -2087,6 +2244,7 @@ private fun WidgetBody(
                 Text(
                     it,
                     style = MaterialTheme.typography.bodySmall,
+                    color = Pb.Muted,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -2096,11 +2254,11 @@ private fun WidgetBody(
             val arr = widgetArr(payload)
             WidgetCard(w, onClick = onOpenPeers) {
                 if (arr == null) {
-                    Text("—", style = MaterialTheme.typography.titleLarge)
+                    Text("—", fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     Text(
                         "fleet unavailable",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Pb.Muted
                     )
                 } else {
                     var online = 0
@@ -2109,36 +2267,49 @@ private fun WidgetBody(
                     }
                     Text(
                         "$online/${arr.length()} ONLINE",
-                        style = MaterialTheme.typography.titleLarge
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Pb.Text
                     )
                     for (i in 0 until minOf(arr.length(), 3)) {
                         val d = arr.optJSONObject(i) ?: continue
                         val on = d.optBoolean("online")
+                        val id = d.optString("id")
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            StatusDot(color = if (on) StateOnline else StateStopped, pulsing = false)
-                            Text(
-                                d.optString("id"),
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            LetterAvatar(id)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    id,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Pb.Text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    if (on) "online" else "offline",
+                                    fontSize = 10.sp,
+                                    color = if (on) Pb.Green else Pb.Muted
+                                )
+                            }
                             val bat = if (d.has("battery")) "${d.optInt("battery")}%" else ""
-                            Text(
-                                bat.ifBlank { if (on) "online" else "offline" },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            if (bat.isNotBlank()) {
+                                Text(
+                                    bat,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Pb.Text
+                                )
+                            }
                         }
                     }
                     if (arr.length() > 3) {
                         Text(
                             "+${arr.length() - 3} more",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = Pb.Muted
                         )
                     }
                 }
@@ -2146,29 +2317,45 @@ private fun WidgetBody(
         }
 
         "system" -> {
+            // v0.20.0: the system card becomes PhoneBox's MEMORY card — uptime
+            // centered in the header, then RAM / SWAP? / DISK rows with
+            // right-aligned values and thin colored bars.
             val o = widgetObj(payload)
             val mem = o?.optDouble("mem_used_pct", -1.0)?.takeIf { it >= 0 }
             val disk = o?.optDouble("disk_used_pct", -1.0)?.takeIf { it >= 0 }
-            val load = o?.optDouble("load1", -1.0)?.takeIf { it >= 0 }
+            val swap = o?.optDouble("swap_used_pct", -1.0)?.takeIf { it >= 0 }
             val up = o?.optInt("uptime_s", -1)?.takeIf { it >= 0 }
             WidgetCard(w) {
-                Text(
-                    if (mem != null) "${fmtPct(mem)} MEM" else "—",
-                    style = MaterialTheme.typography.titleLarge
-                )
-                Text(
-                    listOfNotNull(
-                        disk?.let { "disk ${fmtPct(it)}" },
-                        load?.let { String.format(Locale.US, "load %.1f", it) }
-                    ).joinToString(" · ").ifBlank { "rig telemetry unavailable" },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    up?.let { "up ${fmtUptime(it)}" } ?: "",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (o == null) {
+                    Text("—", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "rig telemetry unavailable",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Pb.Muted
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Eyebrow("MEMORY")
+                        Text(
+                            up?.let { "up ${fmtUptime(it)}" } ?: "",
+                            fontSize = 11.sp,
+                            color = Pb.Muted,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.weight(1f)
+                        )
+                        // keeps the uptime visually centered against the eyebrow
+                        Box(Modifier.size(width = 44.dp, height = 1.dp))
+                    }
+                    if (mem != null) {
+                        MetricRow("RAM", fmtPct(mem), (mem / 100.0).toFloat(), Pb.Lavender)
+                    }
+                    if (swap != null) {
+                        MetricRow("SWAP", fmtPct(swap), (swap / 100.0).toFloat(), Pb.Pink)
+                    }
+                    if (disk != null) {
+                        MetricRow("DISK", fmtPct(disk), (disk / 100.0).toFloat(), Pb.Blue)
+                    }
+                }
             }
         }
 
@@ -2176,16 +2363,18 @@ private fun WidgetBody(
             val o = widgetObj(payload)
             WidgetCard(w) {
                 if (o == null) {
-                    Text("—", style = MaterialTheme.typography.titleLarge)
+                    Text("—", fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     Text(
                         "pm2 unavailable",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Pb.Muted
                     )
                 } else {
                     Text(
                         "${o.optInt("online")}/${o.optInt("total")} UP",
-                        style = MaterialTheme.typography.titleLarge
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Pb.Text
                     )
                     val names = o.optJSONArray("names")
                     val preview = ArrayList<String>()
@@ -2196,9 +2385,13 @@ private fun WidgetBody(
                     Text(
                         preview.joinToString(", ") + more,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = Pb.Muted,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
+                    )
+                    PillBar(
+                        if (o.optInt("total") > 0) o.optInt("online") / o.optInt("total").toFloat() else 0f,
+                        Pb.Green
                     )
                 }
             }
@@ -2208,21 +2401,27 @@ private fun WidgetBody(
             val o = widgetObj(payload)
             WidgetCard(w) {
                 if (o == null) {
-                    Text("—", style = MaterialTheme.typography.titleLarge)
+                    Text("—", fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     Text(
                         "docker unavailable",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Pb.Muted
                     )
                 } else {
                     Text(
                         "${o.optInt("running")}/${o.optInt("total")}",
-                        style = MaterialTheme.typography.titleLarge
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Pb.Text
                     )
                     Text(
                         "containers running",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Pb.Muted
+                    )
+                    PillBar(
+                        if (o.optInt("total") > 0) o.optInt("running") / o.optInt("total").toFloat() else 0f,
+                        Pb.Teal
                     )
                 }
             }
@@ -2232,55 +2431,98 @@ private fun WidgetBody(
             val arr = widgetArr(payload)
             WidgetCard(w) {
                 if (arr == null || arr.length() == 0) {
-                    Text("Nothing playing", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Nothing playing",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Pb.Text
+                    )
                     Text(
                         "no device reports media",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Pb.Muted
                     )
                 } else {
                     val m = arr.optJSONObject(0)
                     val playing = m?.optBoolean("playing") == true
                     val dev = m?.optString("device") ?: ""
-                    Text(
-                        widgetStr(m, "title", "—"),
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        listOfNotNull(
-                            widgetStr(m, "artist", "").takeIf { it.isNotBlank() },
-                            widgetStr(m, "app", "").takeIf { it.isNotBlank() },
-                            dev.takeIf { it.isNotBlank() }
-                        ).joinToString(" · "),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { onMediaCmd(dev, "prev") },
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                            contentPadding = PaddingValues(4.dp)
-                        ) { Text("⏮") }
-                        OutlinedButton(
-                            onClick = { onMediaCmd(dev, if (playing) "pause" else "play") },
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                            contentPadding = PaddingValues(4.dp)
-                        ) { Text(if (playing) "⏸" else "▶") }
-                        OutlinedButton(
-                            onClick = { onMediaCmd(dev, "next") },
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                            contentPadding = PaddingValues(4.dp)
-                        ) { Text("⏭") }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        // rounded-square album-art placeholder with a music note
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Pb.Track),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("♪", fontSize = 26.sp, color = Pb.Pink)
+                        }
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                widgetStr(m, "title", "—"),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Pb.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                listOfNotNull(
+                                    widgetStr(m, "artist", "").takeIf { it.isNotBlank() },
+                                    widgetStr(m, "app", "").takeIf { it.isNotBlank() },
+                                    dev.takeIf { it.isNotBlank() }
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Pb.Muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        // big white circular play/pause button
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
+                                .clickable { onMediaCmd(dev, if (playing) "pause" else "play") },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                if (playing) "⏸" else "▶",
+                                fontSize = 20.sp,
+                                color = Pb.Bg
+                            )
+                        }
+                    }
+                    // seek bar (no position from the hub — a static thin track)
+                    PillBar(0.0f, Pb.Pink)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "⏮",
+                            fontSize = 20.sp,
+                            color = Pb.Text,
+                            modifier = Modifier.clickable { onMediaCmd(dev, "prev") }.padding(8.dp)
+                        )
+                        Text(
+                            "⏭",
+                            fontSize = 20.sp,
+                            color = Pb.Text,
+                            modifier = Modifier.clickable { onMediaCmd(dev, "next") }.padding(8.dp)
+                        )
                     }
                     if (arr.length() > 1) {
                         Text(
                             "+${arr.length() - 1} more devices",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = Pb.Muted
                         )
                     }
                 }
@@ -2291,11 +2533,15 @@ private fun WidgetBody(
             val o = widgetObj(payload)
             WidgetCard(w, onClick = onOpenClips) {
                 if (o == null) {
-                    Text("No clips yet", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "No clips yet",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Pb.Text
+                    )
                     Text(
                         "the fleet pushes them as devices copy",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Pb.Muted
                     )
                 } else {
                     val hasImage = o.optBoolean("has_image")
@@ -2303,6 +2549,7 @@ private fun WidgetBody(
                     Text(
                         text.ifBlank { if (hasImage) "🖼 image" else "—" },
                         style = MaterialTheme.typography.bodyMedium,
+                        color = Pb.Text,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -2311,7 +2558,7 @@ private fun WidgetBody(
                             "${widgetStr(o, "from", "?")} · ${relativeAge(widgetStr(o, "ts", ""))}" +
                             (if (hasImage) " · image" else ""),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = Pb.Muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -2323,42 +2570,187 @@ private fun WidgetBody(
             val arr = widgetArr(payload)
             WidgetCard(w, onClick = onOpenNotifs) {
                 if (arr == null || arr.length() == 0) {
-                    Text("No notifications", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "No notifications",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Pb.Text
+                    )
                     Text(
                         "mirrored notifications land here",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Pb.Muted
                     )
                 } else {
                     for (i in 0 until minOf(arr.length(), 3)) {
                         val n = arr.optJSONObject(i) ?: continue
-                        Text(
-                            widgetStr(n, "title", widgetStr(n, "app", "notification")),
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            "${widgetStr(n, "app", "?")} · ${widgetStr(n, "from", "?")}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            LetterAvatar(widgetStr(n, "app", "?"), 24.dp)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    widgetStr(n, "title", widgetStr(n, "app", "notification")),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Pb.Text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "${widgetStr(n, "app", "?")} · ${widgetStr(n, "from", "?")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Pb.Muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                     if (arr.length() > 3) {
                         Text(
                             "+${arr.length() - 3} more",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = Pb.Muted
                         )
                     }
                 }
             }
         }
 
+        "processes" -> {
+            // v0.20.0: 2-column process tiles with a client-side CPU | RAM
+            // segmented toggle that re-sorts the list.
+            val o = widgetObj(payload)
+            val arr = o?.optJSONArray("items")
+            var sortMem by rememberSaveable(w.id) { mutableStateOf(false) }
+            WidgetCard(w) {
+                if (arr == null || arr.length() == 0) {
+                    Text("—", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "ps unavailable",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Pb.Muted
+                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "${arr.length()} PROCS",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Pb.Text,
+                            modifier = Modifier.weight(1f)
+                        )
+                        SegmentedToggle("CPU", "RAM", !sortMem) { left -> sortMem = !left }
+                    }
+                    val list = ArrayList<JSONObject>()
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { list.add(it) }
+                    val sorted = if (sortMem) list.sortedByDescending { it.optDouble("mem_mb", 0.0) }
+                    else list.sortedByDescending { it.optDouble("cpu", 0.0) }
+                    val maxCpu = (list.maxOfOrNull { it.optDouble("cpu", 0.0) } ?: 1.0).coerceAtLeast(0.01)
+                    val maxMem = (list.maxOfOrNull { it.optDouble("mem_mb", 0.0) } ?: 1.0).coerceAtLeast(0.01)
+                    for (pair in sorted.chunked(2)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            for (p in pair) {
+                                val cpu = p.optDouble("cpu", 0.0)
+                                val mem = p.optDouble("mem_mb", 0.0)
+                                val cnt = p.optInt("count", 1)
+                                val name = p.optString("name", "?")
+                                val frac = (if (sortMem) mem / maxMem else cpu / maxCpu).toFloat()
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Pb.Bg)
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        LetterAvatar(name, 24.dp)
+                                        Text(
+                                            name,
+                                            fontSize = 12.sp,
+                                            color = Pb.Text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Row(verticalAlignment = Alignment.Bottom) {
+                                        Text(
+                                            if (cnt > 1) "×$cnt" else "",
+                                            fontSize = 11.sp,
+                                            color = Pb.Muted,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Column(horizontalAlignment = Alignment.End) {
+                                            Text(
+                                                if (sortMem) String.format(Locale.US, "%.0fM", mem)
+                                                else String.format(Locale.US, "%.1f%%", cpu),
+                                                fontSize = 16.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Pb.Text
+                                            )
+                                            Text(
+                                                String.format(Locale.US, "%.0f MB", mem),
+                                                fontSize = 10.sp,
+                                                color = Pb.Muted
+                                            )
+                                        }
+                                    }
+                                    PillBar(frac, Pb.Pink)
+                                }
+                            }
+                            if (pair.size == 1) Box(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        "clock" -> WidgetCard(w) {
+            // v0.20.0: client-rendered local clock (no hub data), ticked 30s.
+            var now by remember { mutableStateOf(java.time.LocalDateTime.now()) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    delay(30_000)
+                    now = java.time.LocalDateTime.now()
+                }
+            }
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    String.format(Locale.US, "%02d:%02d", now.hour, now.minute),
+                    fontSize = 40.sp,
+                    fontWeight = FontWeight.Thin,
+                    color = Pb.Text,
+                    letterSpacing = (-1).sp,
+                    lineHeight = 40.sp
+                )
+                Text(
+                    String.format(Locale.US, "%02d", now.second),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Light,
+                    color = Pb.Pink,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+            }
+            Text(
+                now.format(java.time.format.DateTimeFormatter.ofPattern("EEEE d MMMM", Locale.US)),
+                style = MaterialTheme.typography.bodySmall,
+                color = Pb.Muted
+            )
+        }
+
         else -> WidgetCard(w) {
-            Text("Unknown widget", style = MaterialTheme.typography.bodySmall)
+            Text("Unknown widget", style = MaterialTheme.typography.bodySmall, color = Pb.Muted)
         }
     }
 }

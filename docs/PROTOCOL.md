@@ -519,11 +519,16 @@ DEFAULT 1, created_at TEXT)`. Seed page 0 with the nine built-in types once
 `connection, actions, fleet, system, pm2, docker, media, clip, notifications`
 (ids = type names).
 
+v0.20.0: `processes` and `clock` are seeded **if absent by type** on boot
+(own `config` flag `widgets_seeded_v020`, appended at the end of page 0 —
+existing rows keep their ids and order).
+
 ### Type registry (`GET /widgets` → `types`)
 
 Each entry: `{type, name, description, size, default_config}`. Built-in types
 and default sizes: `connection` md, `actions` wide, `fleet` md, `system` md,
-`pm2` md, `docker` sm, `media` wide, `clip` wide, `notifications` wide.
+`pm2` md, `docker` sm, `media` wide, `clip` wide, `notifications` wide,
+`processes` wide, `clock` md.
 `size` is the client's column span hint: `sm`/`md` = half width, `wide` =
 both columns.
 
@@ -578,6 +583,35 @@ Payloads:
   row (text truncated to 200 chars); `null` when there are no clips.
 - `notifications`: the 5 newest mirrored notifications as
   `[{app, title, text, ts, from}]`.
+- `processes` (v0.20.0): `{ts, total_cpu, items:[{name, cpu, mem_mb, count}]}`
+  — `ps -eo comm,pcpu,pmem,rss --sort=-pcpu` (execFile, 4 s timeout), rows
+  aggregated by identical `comm` (count + summed cpu/mem), top 16 by summed
+  CPU; `cpu` is summed %CPU (one decimal), `mem_mb` summed RSS in MB,
+  `total_cpu` the summed pcpu of every parsed row; `null` if ps is missing.
+- `clock` (v0.20.0): always `null` — the client renders local time/date.
+
+### Android (v0.20.0, versionCode 23)
+
+- PhoneBox-look restyle, app-wide: bg `#0B100E`, cards `#161C19` with a 1dp
+  `#232B26` hairline and 20dp radius, muted `#8B938F`, white values, hot pink
+  `#FF4D8F` for uppercase bold-italic letter-spaced eyebrow labels, progress
+  bars and the active nav pill. Metric accents: teal (CPU), green, lavender
+  (RAM), amber, pink (SWAP), pale blue (DISK). Theme no longer follows dynamic
+  color / system light mode.
+- PANEL hero: status line (status dot · device id · battery % when known) +
+  giant thin clock `HH:MM` with superscript seconds + date, ticked every 30 s;
+  bell and admin ⋮ stay in the status line.
+- Cards: `connection` (status line), `actions` (pill buttons), `fleet` (letter
+  avatars), `system` → MEMORY card (uptime centered in the header; RAM / SWAP
+  if present / DISK rows with right-aligned values + thin colored bars), `pm2`,
+  `docker`, `media` (rounded art placeholder, white play circle, seek track,
+  transport row), `clip`, `notifications` (letter avatars), `processes`
+  (2-column tiles: avatar, name + ×count, CPU% big / mem small right, pink bar
+  scaled to the list max; CPU | RAM segmented toggle re-sorts client-side),
+  `clock` (client-rendered local clock).
+- Bottom nav: pill bar with a pink-tinted active pill and a page dot.
+- Existing behaviour kept: tap navigation, editor overlay, 15 s poll,
+  pull-to-refresh, destructive-action PIN dialog.
 
 ### Android (v0.19.0, versionCode 22)
 

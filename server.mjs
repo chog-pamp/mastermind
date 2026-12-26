@@ -258,6 +258,11 @@ const WIDGET_TYPES = [
     description: 'Latest clip from the shared history', default_config: {} },
   { type: 'notifications', name: 'Notifications', size: 'wide',
     description: 'The last five mirrored notifications', default_config: {} },
+  // Task 3.7 (v0.20.0): PhoneBox-look additions.
+  { type: 'processes', name: 'Processes', size: 'wide',
+    description: 'Top processes by CPU with memory (ps)', default_config: {} },
+  { type: 'clock', name: 'Clock', size: 'md',
+    description: 'Local time and date (rendered on the device)', default_config: {} },
 ];
 const WIDGET_TYPE_MAP = new Map(WIDGET_TYPES.map(t => [t.type, t]));
 const WIDGET_SIZES = new Set(['sm', 'md', 'wide']);
@@ -301,6 +306,30 @@ function migrate013() {
   console.log('[mastermind] widgets seeded: 9 page-0 defaults');
 }
 migrate013();
+
+// Task 3.7 (v0.20.0): seed the two new widget types if absent. Guarded by its
+// own config flag and by type — existing rows keep their ids/order untouched.
+function seedWidgets020() {
+  if (db.prepare('SELECT 1 FROM config WHERE key = ?').get('widgets_seeded_v020')) return;
+  const ins = db.prepare(`INSERT OR IGNORE INTO widgets
+    (id, type, title, config, page, position, size, enabled, created_at)
+    VALUES (?, ?, ?, ?, 0, ?, ?, 1, ?)`);
+  const extra = [['processes', 'Processes', 'wide'], ['clock', 'Clock', 'md']];
+  const ts = new Date().toISOString();
+  const tx = db.transaction(() => {
+    for (const [type, title, size] of extra) {
+      if (db.prepare('SELECT 1 FROM widgets WHERE type = ?').get(type)) continue;
+      const pos = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS p FROM widgets WHERE page = 0').get().p;
+      const def = WIDGET_TYPE_MAP.get(type);
+      ins.run(type, type, title, JSON.stringify(def?.default_config || {}), pos, size, ts);
+    }
+    db.prepare('INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)')
+      .run('widgets_seeded_v020', ts);
+  });
+  tx();
+  console.log('[mastermind] widgets seeded: processes + clock (if absent)');
+}
+seedWidgets020();
 
 // Folder root for every share (created at boot above; gitignored).
 const SHARES_ROOT = join(ROOT, 'data', 'shares');
@@ -1926,6 +1955,41 @@ function providerMedia() {
   }));
 }
 
+// Task 3.7 (v0.20.0): top processes for the processes widget. ps output is
+// comm pcpu pmem rss; aggregate identical comm (count + summed cpu/mem) and
+// return the top 16 by summed CPU. total_cpu is the summed pcpu of all rows.
+async function providerProcesses() {
+  const out = await execFileSafe('ps', ['-eo', 'comm,pcpu,pmem,rss', '--sort=-pcpu']);
+  if (!out) return null;
+  const agg = new Map();
+  let totalCpu = 0;
+  const lines = out.split('\n').slice(1);
+  for (const line of lines) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    const rss = Number(parts[parts.length - 1]);
+    const cpu = Number(parts[parts.length - 3]);
+    const name = parts.slice(0, parts.length - 3).join(' ').slice(0, 40);
+    if (!name || !Number.isFinite(cpu)) continue;
+    totalCpu += cpu;
+    const a = agg.get(name) || { name, cpu: 0, mem_mb: 0, count: 0 };
+    a.cpu += cpu;
+    a.mem_mb += (Number.isFinite(rss) ? rss : 0) / 1024;
+    a.count += 1;
+    agg.set(name, a);
+  }
+  const items = [...agg.values()]
+    .map(a => ({
+      name: a.name,
+      cpu: Math.round(a.cpu * 10) / 10,
+      mem_mb: Math.round(a.mem_mb * 10) / 10,
+      count: a.count,
+    }))
+    .sort((a, b) => b.cpu - a.cpu || b.mem_mb - a.mem_mb)
+    .slice(0, 16);
+  return { ts: Date.now(), total_cpu: Math.round(totalCpu * 10) / 10, items };
+}
+
 function providerClip() {
   const r = db.prepare(`SELECT id, from_device, text, image_mime, pinned, created_at
     FROM clip_history ORDER BY created_at DESC, rowid DESC LIMIT 1`).get();
@@ -1950,13 +2014,16 @@ function invalidateWidgetData() { widgetsDataCache.at = 0; }
 async function computeWidgetData(device) {
   const now = Date.now();
   if (!widgetsDataCache.data || now - widgetsDataCache.at > 5_000) {
-    const [pm2, docker] = await Promise.all([providerPm2(), providerDocker()]);
+    const [pm2, docker, processes] = await Promise.all([
+      providerPm2(), providerDocker(), providerProcesses(),
+    ]);
     widgetsDataCache.data = {
       actions: providerActions(),
       fleet: providerFleet(),
       system: providerSystem(),
       pm2,
       docker,
+      processes,
       media: providerMedia(),
       clip: providerClip(),
       notifications: providerNotifications(),
@@ -1973,6 +2040,7 @@ async function computeWidgetData(device) {
   const data = {};
   for (const w of db.prepare('SELECT id, type FROM widgets ORDER BY page, position, id').all()) {
     data[w.id] = w.type === 'connection' ? connection
+      : w.type === 'clock' ? null
       : (Object.prototype.hasOwnProperty.call(widgetsDataCache.data, w.type)
         ? widgetsDataCache.data[w.type] : null);
   }

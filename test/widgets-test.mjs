@@ -43,7 +43,7 @@ async function rest(device, method, path, body, { noAuth = false } = {}) {
 }
 
 const TYPE_NAMES = ['connection', 'actions', 'fleet', 'system', 'pm2', 'docker',
-  'media', 'clip', 'notifications'];
+  'media', 'clip', 'notifications', 'processes', 'clock'];
 const TEST_TITLE = `mm widget ${Date.now().toString(36)}`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -58,13 +58,13 @@ async function main() {
     Array.isArray(before.json?.types) && Array.isArray(before.json?.widgets),
     { status: before.status });
   const types = before.json?.types || [];
-  check('registry has all nine types', TYPE_NAMES.every(t => types.some(x => x.type === t)) &&
-    types.length === 9, { types: types.map(t => t.type) });
+  check('registry has all eleven types', TYPE_NAMES.every(t => types.some(x => x.type === t)) &&
+    types.length === 11, { types: types.map(t => t.type) });
   check('registry entries have name/description/size/default_config',
     types.every(t => typeof t.name === 'string' && t.name.length > 0 &&
       typeof t.description === 'string' && typeof t.size === 'string' &&
       t.default_config && typeof t.default_config === 'object'));
-  check('page-0 seeds: all nine present, ordered, enabled',
+  check('page-0 seeds: all eleven present, ordered, enabled',
     TYPE_NAMES.every(t => snap.some(w => w.id === t)) &&
     snap.every(w => w.page === 0 && w.enabled === true) &&
     snap.map(w => w.position).every((p, i, a) => i === 0 || p >= a[i - 1]),
@@ -199,6 +199,23 @@ async function main() {
     d.notifications.every(n => typeof n.app === 'string' && typeof n.title === 'string' &&
       typeof n.text === 'string' && typeof n.ts === 'number' && typeof n.from === 'string'),
     { count: d.notifications?.length });
+
+  // Task 3.7 (v0.20.0): processes provider + clock (no hub data).
+  const proc = d.processes;
+  check('processes: {ts,total_cpu,items[]} with ≤16 numeric rows', proc &&
+    typeof proc.ts === 'number' && typeof proc.total_cpu === 'number' &&
+    Array.isArray(proc.items) && proc.items.length > 0 && proc.items.length <= 16 &&
+    proc.items.every(p => typeof p.name === 'string' && p.name.length > 0 &&
+      typeof p.cpu === 'number' && p.cpu >= 0 &&
+      typeof p.mem_mb === 'number' && p.mem_mb >= 0 &&
+      Number.isInteger(p.count) && p.count >= 1) &&
+    proc.items.every((p, i, a) => i === 0 || p.cpu <= a[i - 1].cpu),
+    { total_cpu: proc?.total_cpu, count: proc?.items?.length,
+      top: proc?.items?.slice(0, 3) });
+  check('clock: seeded, registry entry, data entry null', 
+    snap.some(w => w.type === 'clock') &&
+    types.some(t => t.type === 'clock') && d.clock === null,
+    { clockData: d.clock });
 
   // 7) ~5s cache: two immediate calls return the same ts
   const again = await rest('rig', 'GET', '/widgets/data');
